@@ -1,0 +1,4 @@
+anthropic>=2.20
+google-auth>=2.30
+requests>=2.32
+pillow>=10.0

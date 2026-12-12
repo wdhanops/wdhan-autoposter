@@ -1,0 +1,91 @@
+# WD-HAN auto-poster
+
+Posts clips of Lift Off and Wild Things to the band's own TikTok, Instagram and
+YouTube accounts, pairing a clip with a hook from the control sheet. Spencer adds
+clips and hooks; everything else runs on its own.
+
+## How it works
+
+- **Control sheet** ("WD-HAN Auto-poster control" in Drive): Hooks, Clips, Tags,
+  Settings and Log tabs. Hooks and clips can be switched off with N in Active.
+- **Clips folder** ("WD-HAN Auto-poster / Clips"): drop video files into the
+  "Lift Off" or "Wild Things" subfolder. New files are added to the Clips tab on
+  the next posting run. Add a new song by adding a subfolder with its name.
+- **Intros folder** ("WD-HAN Auto-poster / Intros"): short openers (a reaction,
+  a logo sting, someone hitting play). New files are added to the Intros tab.
+  About `intro_share` percent of posts open with one, rotating so the least
+  recently used comes next. Up to 4 seconds of each is used. An intro with its
+  own sound plays that, then the song; a silent intro (or Sound set to "song")
+  has the song play underneath. The hook shows over the intro and carries on.
+- **Styles tab and Fonts folder**: each row is one look for the hook (font, text
+  colour, outline, box, position, size, all caps). Switched-on looks rotate, and
+  the same account never gets the same look twice in a row. Put .ttf or .otf
+  files in the Fonts folder and name them in the Font column. Mistakes are
+  explained in the Notes column; a row with a bad colour is skipped, and with no
+  usable rows the five built-in looks are used. A look is only used for a hook
+  that fits on screen in it.
+- **Times**: each platform gets its own posting times each day, spread through
+  the posting window and different every day (`autoposter/schedule.py`).
+- **Variety between posts**: each post uses a different section and length of
+  the clip, rotates hooks without repeating a pairing, and changes the hook's
+  look and position and whether it stays up or shows only for the opening seconds.
+- **Quality checks**: loudness set to -14 LUFS, short audio fades, text kept clear
+  of the apps' buttons and captions, cuts that are mostly black or near silent
+  are skipped, and every finished video is checked (size, sound, length) before
+  posting. Hooks too long to fit on screen are flagged in the Hooks tab's Notes.
+- **Captions**: written per post by Claude (if an Anthropic key is set) or from
+  simple templates, with 3 to 5 hashtags from the Tags tab. Never lyrics.
+- **Posting**: through Upload-Post's API. Every attempt is written to the Log tab.
+
+## Settings tab
+
+| Setting | Default | Meaning |
+|---|---|---|
+| paused | no | yes stops all posting |
+| posts_per_day | 3 | per platform, up to 10, capped at 2 per active clip |
+| platforms | tiktok,instagram,youtube | which accounts post; add facebook once a Page is connected |
+| window_start / window_end | 10:00 / 22:00 | posting window, 24-hour clock |
+| timezone | America/New_York | for the window |
+| min_seconds / max_seconds | 10 / 35 | cut length range |
+| tiktok_privacy | PUBLIC_TO_EVERYONE | SELF_ONLY for private testing |
+| intro_share | 40 | percent of posts that open with an intro; 0 turns intros off |
+| hook_full_share | 60 | percent of posts where the hook stays up the whole video |
+| hook_min_seconds | 3.5 | shortest time a timed hook stays up |
+| hook_max_seconds | 6 | longest time a timed hook stays up |
+
+## One-time setup
+
+1. Create the three band accounts. Instagram must be a professional account.
+2. Sign up for Upload-Post (Basic, about $24 a month), create one profile, and
+   connect the three accounts to it. Note the profile name and API key.
+3. In Google Cloud, create a project, turn on the Google Sheets API and Google
+   Drive API, create a service account and download its JSON key. Share the
+   control sheet (Editor) and the Clips, Intros and Fonts folders (Viewer) with the service
+   account's email address.
+4. Put this code in a GitHub repository. Add repository secrets
+   `GOOGLE_SERVICE_ACCOUNT_JSON`, `UPLOADPOST_API_KEY` and, optionally,
+   `ANTHROPIC_API_KEY`; and variables `CONTROL_SHEET_ID`, `CLIPS_FOLDER_ID`, `INTROS_FOLDER_ID`, `FONTS_FOLDER_ID`, `FACEBOOK_PAGE_ID` (only with more than one Page),
+   `UPLOADPOST_USER`, and `DRY_RUN=1` for the first days.
+5. Ask the distributor to allowlist the YouTube channel for Content ID, so the
+   band's own clips don't get claimed.
+6. Run the workflow by hand (Actions > Post clips > Run workflow) with dry run on.
+   The videos are attached to the run to watch. When they look right, set the
+   `DRY_RUN` variable to 0.
+
+## Running locally
+
+    pip install -r requirements.txt     # plus ffmpeg
+    python -m pytest tests
+    python -m autoposter.run --check    # is anything due?
+
+## Google sign-in without a key file
+
+Some Google organisations block service account keys. Then GitHub signs in as the
+service account through Workload Identity Federation instead:
+
+1. Create the repo first, so you know its name (github-name/wdhan-autoposter).
+2. In Google Cloud Console, in the WD-HAN Auto-poster project, open Cloud Shell and run
+   `scripts/google-keyless-setup.sh github-name/wdhan-autoposter` (paste the script's
+   contents, or upload the file).
+3. Add the two variables it prints, `GCP_WIF_PROVIDER` and `GCP_SERVICE_ACCOUNT`, to the
+   repo's Actions variables. Leave the `GOOGLE_SERVICE_ACCOUNT_JSON` secret out.

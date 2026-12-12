@@ -1,0 +1,402 @@
+"""One scheduler tick: post anything that has come due, then stop.
+
+The workflow runs this every 30 minutes. Each platform has its own plan of
+posting times for the day (see schedule.py), so times shift from day to day and
+differ between platforms. When a slot comes due, this picks a clip and hook,
+plans a fresh cut and hook style, renders, checks the result, writes a caption,
+posts, and logs it.
+
+  python -m autoposter.run --check   only report whether anything is due
+  python -m autoposter.run           post whatever is due
+  POST_NOW=1                         post one video per platform right away
+
+Environment:
+  GOOGLE_SERVICE_ACCOUNT_JSON  service account key (JSON text)
+  CONTROL_SHEET_ID             the "WD-HAN Auto-poster" Google Sheet
+  CLIPS_FOLDER_ID              Drive folder holding one subfolder per song
+  INTROS_FOLDER_ID             optional; Drive folder of short intro clips
+  FONTS_FOLDER_ID              optional; Drive folder of font files for the Styles tab
+  UPLOADPOST_API_KEY, UPLOADPOST_USER
+  FACEBOOK_PAGE_ID             optional; only needed if more than one Page is connected
+  ANTHROPIC_API_KEY            optional; without it captions use simple templates
+  DRY_RUN                      "1" to render and log without posting
+  OUTPUT_DIR                   optional; finished videos are copied here
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import random
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+from . import captions, google_io, picker, render, schedule
+
+ALL_PLATFORMS = ("tiktok", "instagram", "youtube", "facebook")
+DEFAULTS = {
+    "paused": "no",
+    "posts_per_day": "3",
+    "platforms": "tiktok,instagram,youtube",
+    "window_start": "10:00",
+    "window_end": "22:00",
+    "timezone": "America/New_York",
+    "min_seconds": "10",
+    "max_seconds": "35",
+    "tiktok_privacy": "PUBLIC_TO_EVERYONE",
+    "intro_share": "40",
+    "hook_full_share": "60",
+    "hook_min_seconds": "3.5",
+    "hook_max_seconds": "6",
+}
+# Log tab columns
+LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
+            "status", "request_id", "slot", "cut", "style", "intro"]
+DONE = ("sent", "posted", "dry run")
+
+
+def yes(v: str) -> bool:
+    return (v or "").strip().lower() in ("y", "yes", "true", "1", "on")
+
+
+def load_settings(sheet) -> dict:
+    s = dict(DEFAULTS)
+    for row in sheet.rows("Settings"):
+        if len(row) >= 2 and row[0].strip() and row[1].strip():
+            s[row[0].strip().lower()] = row[1].strip()
+    return s
+
+
+def num(settings: dict, key: str) -> float:
+    try:
+        return float(settings[key])
+    except (KeyError, ValueError):
+        return float(DEFAULTS[key])
+
+
+def sync_clips(gs, sheet, folder_id: str, now: datetime) -> None:
+    """Add any new video in a song subfolder to the Clips tab, switched on."""
+    known = {r[0] for r in sheet.rows("Clips") if r}
+    new_rows = []
+    for sub in google_io.list_videos(gs, folder_id):
+        if sub["mimeType"] != "application/vnd.google-apps.folder":
+            continue
+        for f in google_io.list_videos(gs, sub["id"]):
+            if f["mimeType"].startswith("video/") and f["id"] not in known:
+                new_rows.append([f["id"], f["name"], sub["name"], "Y", now.strftime("%Y-%m-%d"), ""])
+    sheet.append("Clips", new_rows)
+
+
+def sync_intros(gs, sheet, folder_id: str, now: datetime) -> None:
+    """Add any new video in the Intros folder to the Intros tab, switched on."""
+    known = {r[0] for r in sheet.rows("Intros") if r}
+    new_rows = [[f["id"], f["name"], "Y", now.strftime("%Y-%m-%d"), "", ""]
+                for f in google_io.list_videos(gs, folder_id)
+                if f["mimeType"].startswith("video/") and f["id"] not in known]
+    sheet.append("Intros", new_rows)
+
+
+def load_intros(sheet) -> list[dict]:
+    """Active intros: [{"id", "name", "song", "sound"}]. Song blank means any song."""
+    out = []
+    for r in sheet.rows("Intros"):
+        r = r + [""] * (6 - len(r))
+        if r[0] and (not r[2].strip() or yes(r[2])):
+            out.append({"id": r[0], "name": r[1], "sound": r[4], "song": r[5].strip()})
+    return out
+
+
+def choose_intro(intros: list[dict], song: str, rows: list[dict], share: float,
+                 rng: random.Random) -> dict | None:
+    """Use an intro on about `share` percent of posts, rotating so the one used
+    least recently comes up next."""
+    fits = [i for i in intros if not i["song"] or i["song"].lower() in (song.lower(), "both")]
+    if not fits or rng.uniform(0, 100) >= share:
+        return None
+    last = {}
+    for r in rows:
+        if r.get("intro") and r.get("when"):
+            last[r["intro"]] = max(last.get(r["intro"], r["when"]), r["when"])
+    oldest = min(last.get(i["id"], datetime.min.replace(tzinfo=timezone.utc)) for i in fits)
+    pool = [i for i in fits if last.get(i["id"], datetime.min.replace(tzinfo=timezone.utc)) == oldest]
+    return rng.choice(pool)
+
+
+FONT_TYPES = (".ttf", ".otf")
+
+
+def load_fonts(gs, folder_id: str, work: str) -> dict[str, str]:
+    """Download the font files in the Fonts folder. Returns {lower-case name: path},
+    keyed both with and without the extension."""
+    from PIL import ImageFont
+    fonts = {}
+    for f in google_io.list_videos(gs, folder_id):
+        name = f["name"]
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in FONT_TYPES:
+            continue
+        path = os.path.join(work, f"font-{f['id']}{ext}")
+        google_io.download(gs, f["id"], path)
+        try:
+            ImageFont.truetype(path, 40)
+        except OSError:
+            continue
+        fonts[name.lower()] = path
+        fonts[os.path.splitext(name)[0].lower()] = path
+    return fonts
+
+
+def load_styles(sheet, fonts: dict[str, str]) -> list[render.Style]:
+    """Active looks from the Styles tab. Problems go in its Notes column (K).
+    With no usable rows, the built-in looks are used."""
+    styles = []
+    for i, r in enumerate(sheet.rows("Styles"), start=2):
+        r = r + [""] * (11 - len(r))
+        if not any(c.strip() for c in r[:10]):
+            continue
+        if r[1].strip() and not yes(r[1]):
+            continue
+        style, note = render.style_from_row(r[:10], fonts)
+        if note != r[10].strip():
+            sheet.set_cell("Styles", f"K{i}", note)
+        if style:
+            styles.append(style)
+    return styles
+
+
+def load_hooks(sheet, font: str | None, styles: list | None = None) -> list[picker.Hook]:
+    rows = sheet.rows("Hooks")
+    used_ids = {r[0] for r in rows if r and r[0]}
+    n = len(used_ids) + 1
+    hooks = []
+    for i, r in enumerate(rows, start=2):
+        r = r + [""] * (6 - len(r))
+        hook_id, text, song, active, added, notes = (r[0].strip(), r[1].strip(), r[2].strip(),
+                                                     r[3], r[4], r[5])
+        if not text:
+            continue
+        if not hook_id:
+            while f"H{n:03d}" in used_ids:
+                n += 1
+            hook_id = f"H{n:03d}"
+            used_ids.add(hook_id)
+            sheet.set_cell("Hooks", f"A{i}", hook_id)
+            if not added:
+                added = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                sheet.set_cell("Hooks", f"E{i}", added)
+        if active.strip() and not yes(active):
+            continue
+        fits = (any(render.hook_fits(text, style=st) for st in styles) if styles
+                else bool(font) and render.hook_fits(text, font))
+        if (font or styles) and not fits:
+            if not notes.strip():
+                sheet.set_cell("Hooks", f"F{i}", "Too long to fit on screen. Shorten it to use it.")
+            continue
+        hooks.append(picker.Hook(hook_id, text, song or "Both", google_io.parse_time(added)))
+    return hooks
+
+
+def load_clips(sheet) -> tuple[list[picker.Clip], dict[str, str]]:
+    clips, notes = [], {}
+    for r in sheet.rows("Clips"):
+        r = r + [""] * (6 - len(r))
+        if not r[0] or (r[3].strip() and not yes(r[3])):
+            continue
+        clips.append(picker.Clip(r[0], r[2], google_io.parse_time(r[4])))
+        notes[r[0]] = r[5]
+    return clips, notes
+
+
+def load_tags(sheet) -> dict[str, list[str]]:
+    tags: dict[str, list[str]] = {}
+    for r in sheet.rows("Tags"):
+        r = r + [""] * (3 - len(r))
+        if r[1] and (not r[2].strip() or yes(r[2])):
+            tags.setdefault(r[0].strip().lower() or "both", []).append(r[1])
+    return tags
+
+
+def load_log_rows(sheet) -> list[dict]:
+    out = []
+    for r in sheet.rows("Log"):
+        r = r + [""] * (len(LOG_COLS) - len(r))
+        row = dict(zip(LOG_COLS, r))
+        row["when"] = google_io.parse_time(row["time"])
+        if row["when"]:
+            out.append(row)
+    return out
+
+
+def done_slots(rows: list[dict], platform: str) -> set[str]:
+    """Slots that posted, or failed twice (so a broken post isn't retried forever)."""
+    done, fails = set(), {}
+    for r in rows:
+        if r["platform"] != platform or not r["slot"]:
+            continue
+        if r["status"] in DONE or r["status"].startswith("skipped"):
+            done.add(r["slot"])
+        elif r["status"].startswith("failed"):
+            fails[r["slot"]] = fails.get(r["slot"], 0) + 1
+            if fails[r["slot"]] >= 2:
+                done.add(r["slot"])
+    return done
+
+
+def per_day(settings: dict, n_clips: int) -> int:
+    """Posts per platform per day: the setting, capped at 10, and at two per
+    active clip so a small pool isn't stretched too thin."""
+    want = int(num(settings, "posts_per_day"))
+    return max(0, min(want, schedule.MAX_PER_DAY, max(1, 2 * n_clips)))
+
+
+def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
+            force: bool) -> dict[str, schedule.Slot]:
+    platforms = [p.strip().lower() for p in settings["platforms"].split(",") if p.strip()]
+    if force:
+        return {p: schedule.Slot(f"manual-{now:%Y%m%dT%H%M}", now) for p in platforms}
+    n = per_day(settings, n_clips)
+    due = {}
+    for p in platforms:
+        s = schedule.due_slot(now, p, n, done_slots(rows, p), settings["timezone"],
+                              settings["window_start"], settings["window_end"])
+        if s:
+            due[p] = s
+    return due
+
+
+def write_output(name: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write(f"{name}={value}\n")
+
+
+def main(argv: list[str]) -> int:
+    now = datetime.now(timezone.utc)
+    check_only = "--check" in argv
+    dry = yes(os.environ.get("DRY_RUN", ""))
+    force = yes(os.environ.get("POST_NOW", ""))
+    gs = google_io.session()
+    sheet = google_io.Sheet(gs, os.environ["CONTROL_SHEET_ID"])
+    settings = load_settings(sheet)
+    if yes(settings["paused"]):
+        print("Paused in the Settings tab; nothing posted.")
+        write_output("due", "false")
+        return 0
+
+    rows = load_log_rows(sheet)
+    if check_only:
+        clips, _ = load_clips(sheet)
+        due = due_now(settings, rows, len(clips), now, force)
+        print("Due:", ", ".join(f"{p} {s.slot_id}" for p, s in due.items()) or "nothing")
+        write_output("due", "true" if due else "false")
+        return 0
+
+    sync_clips(gs, sheet, os.environ["CLIPS_FOLDER_ID"], now)
+    intros = []
+    if os.environ.get("INTROS_FOLDER_ID"):
+        sync_intros(gs, sheet, os.environ["INTROS_FOLDER_ID"], now)
+        intros = load_intros(sheet)
+    font = render.find_font()
+    clips, clip_notes = load_clips(sheet)
+    due = due_now(settings, rows, len(clips), now, force)
+    if not due:
+        print("Nothing due.")
+        return 0
+
+    log = [picker.LogEntry(r["when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
+           for r in rows if r["status"] in DONE]
+    rng = random.Random()
+    out_dir = os.environ.get("OUTPUT_DIR")
+    failures = 0
+    with tempfile.TemporaryDirectory() as work:
+        fonts = (load_fonts(gs, os.environ["FONTS_FOLDER_ID"], work)
+                 if os.environ.get("FONTS_FOLDER_ID") else {})
+        styles = load_styles(sheet, fonts) or list(render.STYLES)
+        hooks = load_hooks(sheet, font, styles)
+        tags = load_tags(sheet)
+        for platform, slot in due.items():
+            result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows,
+                              settings, rng, work, now, dry, out_dir, intros, styles)
+            failures += result.startswith("failed")
+    return 1 if failures else 0
+
+
+def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows, settings,
+             rng, work, now, dry, out_dir, intros=(), styles=None) -> str:
+    choice = picker.pick(platform, clips, hooks, log, now=now, rng=rng)
+    if not choice:
+        print(f"{platform}: no clip and hook pair available")
+        return "skipped"
+    clip, hook = choice
+    src = os.path.join(work, f"{clip.clip_id}.src")
+    if not os.path.exists(src):
+        google_io.download(gs, clip.clip_id, src)
+    # Earlier cuts of this clip, and this platform's last hook style, to steer away from.
+    used_starts = []
+    last_style = None
+    for r in rows:
+        if r["clip_id"] == clip.clip_id and r["cut"]:
+            try:
+                used_starts.append(float(r["cut"].split("-")[0]))
+            except ValueError:
+                pass
+        if r["platform"] == platform and r["style"]:
+            last_style = r["style"]
+    intro_row = choose_intro(list(intros), clip.song, rows, num(settings, "intro_share"), rng)
+    intro = None
+    if intro_row:
+        ipath = os.path.join(work, f"intro-{intro_row['id']}.src")
+        if not os.path.exists(ipath):
+            google_io.download(gs, intro_row["id"], ipath)
+        intro = render.make_intro(ipath, intro_row["sound"])
+    out = os.path.join(work, f"{platform}-{slot.slot_id.replace('#', '-')}.mp4")
+    problems = ["not rendered"]
+    p = None
+    for _ in range(2):  # one retry with a different cut if the first fails the checks
+        fitting = [st for st in (styles or render.STYLES) if render.hook_fits(hook.text, style=st)]
+        p = render.plan(src, used_starts, last_style, rng,
+                        num(settings, "min_seconds"), num(settings, "max_seconds"), intro,
+                        fitting or None, num(settings, "hook_full_share"),
+                        num(settings, "hook_min_seconds"), num(settings, "hook_max_seconds"))
+        render.render(src, hook.text, out, p)
+        problems = render.check_output(out, p.total)
+        if not problems:
+            break
+        used_starts.append(p.start)
+    song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
+    cap = captions.build(clip.song, hook.text, platform, song_tags,
+                         clip_notes.get(clip.clip_id, ""), rng)
+    status, request_id = "dry run", ""
+    if problems:
+        status = "skipped: " + "; ".join(problems)
+    elif not dry:
+        from . import uploadpost
+        key = hashlib.sha256(f"{slot.slot_id}-{platform}".encode()).hexdigest()[:32]
+        try:
+            resp = uploadpost.post(out, platform, cap["caption"], cap["youtube_title"],
+                                   cap["youtube_tags"], key, settings["tiktok_privacy"])
+            status, request_id = "sent", str(resp.get("request_id", ""))
+        except Exception as e:  # keep going with the other platforms
+            status = f"failed: {str(e)[:200]}"
+    if out_dir and os.path.exists(out):
+        os.makedirs(out_dir, exist_ok=True)
+        shutil.copy(out, out_dir)
+    cut = f"{p.start:.1f}-{p.start + p.length:.1f}" if p else ""
+    sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), platform, clip.clip_id,
+                          hook.hook_id, clip.song, hook.text, cap["caption"], status,
+                          request_id, slot.slot_id, cut, p.style.name if p else "",
+                          intro_row["id"] if intro_row else ""]])
+    if status in DONE:
+        log.append(picker.LogEntry(now, platform, clip.clip_id, hook.hook_id, clip.song))
+    rows.append({"when": now, "intro": intro_row["id"] if intro_row else "",
+                 "platform": platform, "clip_id": clip.clip_id, "cut": cut,
+                 "style": p.style.name if p else "", "slot": slot.slot_id, "status": status})
+    print(f"{platform} {slot.slot_id}: {clip.song} / {hook.hook_id} / {p.describe() if p else ''}"
+          f" -> {status}")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

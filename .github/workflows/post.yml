@@ -1,0 +1,61 @@
+name: Post clips
+on:
+  schedule:
+    # Checks every 30 minutes. Most checks find nothing due and stop in under a
+    # minute; the actual posting times come from the plan in schedule.py.
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      post_now:
+        description: "Make one video per platform now instead of waiting for a slot"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Render and log only, don't post (videos are attached to the run)"
+        type: boolean
+        default: true
+concurrency: post-clips
+permissions:
+  contents: read
+  id-token: write   # lets GitHub sign in to Google without a key file
+env:
+  GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+  CONTROL_SHEET_ID: ${{ vars.CONTROL_SHEET_ID }}
+  CLIPS_FOLDER_ID: ${{ vars.CLIPS_FOLDER_ID }}
+  INTROS_FOLDER_ID: ${{ vars.INTROS_FOLDER_ID }}
+  FONTS_FOLDER_ID: ${{ vars.FONTS_FOLDER_ID }}
+  FACEBOOK_PAGE_ID: ${{ vars.FACEBOOK_PAGE_ID }}
+  UPLOADPOST_API_KEY: ${{ secrets.UPLOADPOST_API_KEY }}
+  UPLOADPOST_USER: ${{ vars.UPLOADPOST_USER }}
+  ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+  POST_NOW: ${{ github.event_name == 'workflow_dispatch' && inputs.post_now && '1' || '' }}
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || vars.DRY_RUN }}
+  OUTPUT_DIR: ${{ github.workspace }}/out
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - if: vars.GCP_WIF_PROVIDER != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - id: check
+        run: python -m autoposter.run --check
+      - if: steps.check.outputs.due == 'true'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-inter fonts-dejavu-core
+      - if: steps.check.outputs.due == 'true'
+        run: python -m autoposter.run
+      - if: steps.check.outputs.due == 'true' && env.DRY_RUN == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-videos
+          path: out/
+          retention-days: 7
