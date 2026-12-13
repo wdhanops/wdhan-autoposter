@@ -44,3 +44,30 @@ def test_alternates_song():
     lift = sum(pick("instagram", clips, hooks, log, now=NOW, rng=rng)[0].song == "Lift Off"
                for _ in range(300))
     assert lift > 200
+
+
+def test_song_mix_keeps_to_shares():
+    import random as _r
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from autoposter import picker as P
+    now = _dt(2026, 12, 20, tzinfo=_tz.utc)
+    clips = [P.Clip(f"L{i}", "Lift Off") for i in range(6)] + [P.Clip(f"W{i}", "Wild Things") for i in range(6)]
+    hooks = [P.Hook(f"H{i}", "x", "Both") for i in range(40)]
+    mix = P.parse_mix("Lift Off 75, Wild Things 25%")
+    assert mix == {"lift off": 75.0, "wild things": 25.0}
+    log, rng = [], _r.Random(3)
+    for i in range(200):
+        t = now + _td(hours=8 * i)
+        c, h = P.pick("instagram", clips, hooks, log, now=t, rng=rng, mix=mix)
+        log.append(P.LogEntry(t, "instagram", c.clip_id, h.hook_id, c.song))
+    share = sum(e.song == "Lift Off" for e in log) / len(log)
+    assert 0.70 <= share <= 0.80
+
+
+def test_song_mix_falls_back_when_a_song_has_no_clips():
+    from autoposter import picker as P
+    clips = [P.Clip("L1", "Lift Off")]
+    hooks = [P.Hook("H1", "x", "Both")]
+    got = P.pick("instagram", clips, hooks, [], mix=P.parse_mix("Lift Off 75, Wild Things 25"))
+    assert got and got[0].clip_id == "L1"
+    assert P.pick("instagram", clips, hooks, [], mix=P.parse_mix("Wild Things 100")) is None

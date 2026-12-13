@@ -58,6 +58,7 @@ clips and hooks; everything else runs on its own.
 | hook_min_seconds | 3.5 | shortest time a timed hook stays up |
 | hook_max_seconds | 6 | longest time a timed hook stays up |
 | max_tags | 3 | hashtags on each post, picked at random from the Tags tab |
+| song_mix | (blank) | share of posts per song, e.g. `Lift Off 75, Wild Things 25`; blank alternates songs; songs left out aren't posted |
 
 ## One-time setup
 

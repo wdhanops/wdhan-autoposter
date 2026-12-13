@@ -48,6 +48,7 @@ DEFAULTS = {
     "hook_min_seconds": "3.5",
     "hook_max_seconds": "6",
     "max_tags": "3",
+    "song_mix": "",
 }
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
@@ -330,7 +331,8 @@ def main(argv: list[str]) -> int:
 
 def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows, settings,
              rng, work, now, dry, out_dir, intros=(), styles=None) -> str:
-    choice = picker.pick(platform, clips, hooks, log, now=now, rng=rng)
+    choice = picker.pick(platform, clips, hooks, log, now=now, rng=rng,
+                         mix=picker.parse_mix(settings.get("song_mix", "")) or None)
     if not choice:
         print(f"{platform}: no clip and hook pair available")
         return "skipped"

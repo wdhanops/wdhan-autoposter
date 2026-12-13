@@ -9,6 +9,9 @@ Rules:
   (relaxed automatically when the pool is too small).
 - Songs alternate on each platform where possible.
 - Clips and hooks added in the last NEW_BOOST_DAYS are picked more often.
+- With a song mix (e.g. Lift Off 75, Wild Things 25), each platform's recent posts
+  are kept close to those shares. Songs left out of the mix aren't posted, and a song
+  with no usable clips hands its turn to the others.
 """
 from __future__ import annotations
 
@@ -54,10 +57,49 @@ def _fits(clip: Clip, hook: Hook) -> bool:
     return _norm(hook.song) in (BOTH, _norm(clip.song))
 
 
+MIX_WINDOW = 20  # recent posts per platform used to keep the song mix on target
+
+
+def parse_mix(text: str) -> dict[str, float]:
+    """'Lift Off 75, Wild Things 25' -> {'lift off': 75.0, 'wild things': 25.0}."""
+    mix = {}
+    for part in (text or "").split(","):
+        bits = part.strip().rsplit(" ", 1)
+        if len(bits) == 2:
+            try:
+                mix[_norm(bits[0])] = max(0.0, float(bits[1].rstrip("%")))
+            except ValueError:
+                continue
+    return {k: v for k, v in mix.items() if v > 0}
+
+
+def next_song(platform: str, mix: dict[str, float], log: list[LogEntry],
+              rng: random.Random) -> list[str]:
+    """Songs to try, in order: the one furthest behind its share first."""
+    total = sum(mix.values())
+    recent = sorted((e for e in log if e.platform == platform and _norm(e.song) in mix),
+                    key=lambda e: e.when)[-MIX_WINDOW:]
+    def behind(song):
+        actual = sum(_norm(e.song) == song for e in recent) / len(recent) if recent else 0.0
+        return mix[song] / total - actual
+    if recent and max(behind(s) for s in mix) > 0.1:
+        return sorted(mix, key=behind, reverse=True)
+    first = rng.choices(list(mix), weights=list(mix.values()))[0]
+    return [first] + sorted((s for s in mix if s != first), key=behind, reverse=True)
+
+
 def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry],
-         now: datetime | None = None, rng: random.Random | None = None) -> tuple[Clip, Hook] | None:
+         now: datetime | None = None, rng: random.Random | None = None,
+         mix: dict[str, float] | None = None) -> tuple[Clip, Hook] | None:
     now = now or datetime.now(timezone.utc)
     rng = rng or random.Random()
+    if mix:
+        for song in next_song(platform, mix, log, rng):
+            mine = [c for c in clips if _norm(c.song) == song]
+            got = pick(platform, mine, hooks, log, now, rng) if mine else None
+            if got:
+                return got
+        return None
     pairs = [(c, h) for c in clips for h in hooks if _fits(c, h)]
     if not pairs:
         return None
