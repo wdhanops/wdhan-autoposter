@@ -41,6 +41,8 @@ class Sheet:
 
     def rows(self, tab: str) -> list[list[str]]:
         r = self.s.get(f"{SHEETS}/{self.id}/values/{tab}!A2:Z")
+        if r.status_code == 400 and tab in ("Stats", "Scoreboard"):
+            return []  # tab not made yet
         r.raise_for_status()
         return r.json().get("values", [])
 
@@ -50,6 +52,24 @@ class Sheet:
         r = self.s.post(f"{SHEETS}/{self.id}/values/{tab}!A1:append",
                         params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
                         json={"values": rows})
+        r.raise_for_status()
+
+    def ensure_tab(self, tab: str) -> None:
+        r = self.s.get(f"{SHEETS}/{self.id}", params={"fields": "sheets.properties.title"})
+        r.raise_for_status()
+        if tab in {x["properties"]["title"] for x in r.json().get("sheets", [])}:
+            return
+        r = self.s.post(f"{SHEETS}/{self.id}:batchUpdate",
+                        json={"requests": [{"addSheet": {"properties": {"title": tab}}}]})
+        r.raise_for_status()
+
+    def write_table(self, tab: str, rows: list[list]) -> None:
+        """Replaces everything on a tab with these rows."""
+        self.ensure_tab(tab)
+        r = self.s.post(f"{SHEETS}/{self.id}/values/{tab}!A1:Z:clear")
+        r.raise_for_status()
+        r = self.s.put(f"{SHEETS}/{self.id}/values/{tab}!A1",
+                       params={"valueInputOption": "RAW"}, json={"values": rows})
         r.raise_for_status()
 
     def set_cell(self, tab: str, a1: str, value: str) -> None:

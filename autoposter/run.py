@@ -32,7 +32,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-from . import captions, google_io, picker, render, schedule
+from . import captions, google_io, picker, render, schedule, stats
 
 ALL_PLATFORMS = ("tiktok", "instagram", "youtube", "facebook")
 DEFAULTS = {
@@ -279,6 +279,12 @@ def main(argv: list[str]) -> int:
     gs = google_io.session()
     sheet = google_io.Sheet(gs, os.environ["CONTROL_SHEET_ID"])
     settings = load_settings(sheet)
+    if check_only:
+        # Post numbers keep updating even while posting is paused.
+        try:
+            stats.refresh(sheet, load_log_rows(sheet), now)
+        except Exception as e:  # stats must never stop posting
+            print(f"Stats skipped: {type(e).__name__}: {e}")
     if yes(settings["paused"]):
         print("Paused in the Settings tab; nothing posted.")
         write_output("due", "false")

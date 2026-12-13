@@ -1,0 +1,201 @@
+"""Pulls each live post's numbers from Upload-Post and ranks clips, hooks and hashtags.
+
+Runs on every check (about every 30 minutes) but only asks Upload-Post about posts
+that are due a refresh: a post is first read 2 hours after posting, then every
+6 hours for its first 3 days, then daily until it is 30 days old. Results go to
+the Stats tab (one row per post) and the Scoreboard tab (rankings).
+
+Views on different platforms aren't comparable, so each post is scored against a
+typical post on its own platform: 100 means typical, 200 means twice the views.
+Posts younger than a day aren't scored yet, because their views are still climbing.
+"""
+from __future__ import annotations
+
+import os
+import re
+import statistics
+from datetime import datetime, timedelta
+
+import requests
+
+API = "https://api.upload-post.com/api/uploadposts/post-analytics/{request_id}"
+LIVE = ("sent", "posted")
+FIRST_READ = timedelta(hours=2)
+FAST_UNTIL, FAST_EVERY = timedelta(days=3), timedelta(hours=6)
+SLOW_UNTIL, SLOW_EVERY = timedelta(days=30), timedelta(hours=24)
+SCORE_AFTER = timedelta(hours=24)
+MAX_CALLS = 60          # Upload-Post allows 100 live reads per 5 minutes
+FIRM_POSTS = 5          # below this, a score is marked early
+
+STATS_COLS = ["posted", "platform", "song", "clip", "clip_id", "hook_id", "hook", "tags",
+              "views", "likes", "comments", "shares", "saves", "link", "updated", "request_id",
+              "note"]
+NUM = ("views", "likes", "comments", "shares", "saves")
+
+
+def tags_of(caption: str) -> list[str]:
+    """Hashtags the poster added: they sit in the caption's last paragraph."""
+    last = (caption or "").strip().rsplit("\n\n", 1)[-1]
+    return [t for t in re.findall(r"#\w+", last)]
+
+
+def _first(m: dict, *keys) -> int | None:
+    for k in keys:
+        v = m.get(k)
+        if isinstance(v, (int, float)):
+            return int(v)
+    return None
+
+
+def metrics(m: dict) -> dict:
+    """Puts each platform's numbers into the same five columns."""
+    return {
+        # Facebook Page posts report reach rather than views.
+        "views": _first(m, "views", "plays", "video_views", "reach"),
+        "likes": _first(m, "likes", "reactions"),
+        "comments": _first(m, "comments"),
+        "shares": _first(m, "shares"),
+        "saves": _first(m, "saves", "favorites"),
+    }
+
+
+def fetch(request_id: str, platform: str, key: str) -> dict:
+    """Returns {"metrics": {...}, "link": str, "note": str}. Raises on rate limit."""
+    r = requests.get(API.format(request_id=request_id), params={"platform": platform},
+                     headers={"Authorization": f"Apikey {key}"}, timeout=60)
+    if r.status_code == 429:
+        raise RuntimeError("rate limited")
+    if r.status_code == 404:
+        return {"metrics": {}, "link": "", "note": "not found yet"}
+    r.raise_for_status()
+    p = (r.json().get("platforms") or {}).get(platform) or {}
+    note = p.get("post_metrics_error") or ("" if p.get("post_metrics") else "no numbers yet")
+    return {"metrics": metrics(p.get("post_metrics") or {}), "link": p.get("post_url") or "",
+            "note": str(note)[:200]}
+
+
+def due(posted: datetime, updated: datetime | None, now: datetime) -> bool:
+    age = now - posted
+    if age < FIRST_READ or age > SLOW_UNTIL + SLOW_EVERY:
+        return False
+    if updated is None:
+        return True
+    every = FAST_EVERY if age <= FAST_UNTIL else SLOW_EVERY
+    return now - updated >= every
+
+
+def _int(v: str) -> int | None:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_stats(log_rows: list[dict], old: dict[tuple, dict], clip_names: dict[str, str],
+                now: datetime, reader, max_calls: int = MAX_CALLS) -> tuple[list[dict], int]:
+    """Merges the Log with earlier Stats rows, reading due posts with reader(request_id, platform)."""
+    out, calls = [], 0
+    for r in log_rows:
+        if r.get("status") not in LIVE or not r.get("request_id"):
+            continue
+        k = (r["request_id"], r["platform"])
+        row = dict(old.get(k) or {})
+        row.update({"posted": r["time"], "platform": r["platform"], "song": r["song"],
+                    "clip": clip_names.get(r["clip_id"], r["clip_id"]), "clip_id": r["clip_id"],
+                    "hook_id": r["hook_id"], "hook": r["hook"],
+                    "tags": " ".join(tags_of(r["caption"])), "request_id": r["request_id"]})
+        updated = _parse(row.get("updated", ""))
+        if calls < max_calls and due(r["when"], updated, now):
+            calls += 1
+            got = reader(r["request_id"], r["platform"])
+            for name in NUM:
+                v = got["metrics"].get(name)
+                if v is not None:
+                    row[name] = v
+            row["link"] = got["link"] or row.get("link", "")
+            row["note"] = got["note"]
+            row["updated"] = now.strftime("%Y-%m-%dT%H:%M:%S%z")
+        out.append(row)
+    return out, calls
+
+
+def _parse(v: str) -> datetime | None:
+    try:
+        return datetime.strptime(v, "%Y-%m-%dT%H:%M:%S%z")
+    except (TypeError, ValueError):
+        return None
+
+
+def scoreboard(stats: list[dict], now: datetime) -> list[list]:
+    """Rows for the Scoreboard tab: clips, then hooks, then hashtags, best first."""
+    scored = []
+    for s in stats:
+        views, posted = _int(s.get("views")), _parse(s.get("posted", ""))
+        if views is None or not posted or now - posted < SCORE_AFTER:
+            continue
+        scored.append((s, views))
+    typical = {}
+    for p in {s["platform"] for s, _ in scored}:
+        vals = [v for s, v in scored if s["platform"] == p]
+        typical[p] = max(statistics.median(vals), 1)
+
+    groups: dict[tuple, list] = {}
+    for s, views in scored:
+        keys = [("Clip", s["clip"], s["song"]), ("Hook", s["hook"], "")]
+        keys += [("Hashtag", t, "") for t in s.get("tags", "").split()]
+        for k in keys:
+            groups.setdefault(k, []).append((s, views))
+
+    rows = []
+    for (kind, name, song), items in groups.items():
+        n = len(items)
+        views = sum(v for _, v in items)
+        score = round(100 * statistics.mean(v / typical[s["platform"]] for s, v in items))
+
+        def per_k(*fields):
+            total = sum(_int(s.get(f)) or 0 for s, _ in items for f in fields)
+            return round(1000 * total / views, 1) if views else ""
+        rows.append([kind, name, song, n, round(views / n), score, per_k("likes"),
+                     per_k("comments"), per_k("shares", "saves"),
+                     "early" if n < FIRM_POSTS else "firm"])
+    order = {"Clip": 0, "Hook": 1, "Hashtag": 2}
+    rows.sort(key=lambda r: (order[r[0]], -r[5], -r[3]))
+    head = [f"Updated {now:%Y-%m-%d %H:%M} UTC from {len(scored)} posts at least a day old. "
+            f"Score 100 = a typical post on its platform; 200 = twice the views. "
+            f"Scores marked early rest on fewer than {FIRM_POSTS} posts."]
+    cols = ["Type", "Name", "Song", "Posts", "Avg views", "Score", "Likes per 1k views",
+            "Comments per 1k views", "Shares + saves per 1k views", "Confidence"]
+    return [head, [], cols] + rows
+
+
+def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
+    """Updates the Stats and Scoreboard tabs. Never stops a posting run."""
+    key = os.environ.get("UPLOADPOST_API_KEY", "")
+    if not key or not any(r.get("status") in LIVE and r.get("request_id") for r in log_rows):
+        return
+    old = {}
+    for r in sheet.rows("Stats"):
+        r = r + [""] * (len(STATS_COLS) - len(r))
+        d = dict(zip(STATS_COLS, r))
+        old[(d["request_id"], d["platform"])] = d
+    clip_names = {r[0]: r[1] for r in sheet.rows("Clips") if len(r) > 1}
+
+    def reader(rid, platform):
+        try:
+            return fetch(rid, platform, key)
+        except RuntimeError:
+            raise
+        except Exception as e:  # one bad read shouldn't stop the others
+            return {"metrics": {}, "link": "", "note": f"read failed: {type(e).__name__}"}
+
+    try:
+        stats, calls = build_stats(log_rows, old, clip_names, now, reader)
+    except RuntimeError as e:
+        print(f"Stats: {e}; trying again next run.")
+        return
+    if not calls and len(stats) == len(old):
+        return
+    stats.sort(key=lambda d: d["posted"], reverse=True)
+    sheet.write_table("Stats", [STATS_COLS] + [[d.get(c, "") for c in STATS_COLS] for d in stats])
+    sheet.write_table("Scoreboard", scoreboard(stats, now))
+    print(f"Stats: read {calls} posts, {len(stats)} on the Stats tab.")

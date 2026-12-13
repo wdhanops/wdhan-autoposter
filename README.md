@@ -35,6 +35,13 @@ clips and hooks; everything else runs on its own.
 - **Captions**: written per post by Claude (if an Anthropic key is set) or from
   simple templates, with up to 3 hashtags from the Tags tab (max_tags in Settings). Never lyrics.
 - **Posting**: through Upload-Post's API. Every attempt is written to the Log tab.
+- **Stats and Scoreboard tabs**: every check pulls the numbers for live posts from
+  Upload-Post (first 2 hours after posting, then every 6 hours for 3 days, then daily
+  to 30 days) into the Stats tab, one row per post. The Scoreboard tab ranks clips,
+  hooks and hashtags by Score, where 100 is a typical post on the same platform and
+  200 is twice the views, so YouTube and Instagram numbers can be compared. Posts
+  under a day old aren't scored yet, and anything with fewer than 5 posts is marked
+  early. Both tabs are rewritten by the poster, so edits there don't stick.
 
 ## Settings tab
 
