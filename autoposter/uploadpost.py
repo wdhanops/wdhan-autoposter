@@ -10,6 +10,14 @@ BASE = "https://api.upload-post.com/api"
 API = f"{BASE}/upload"
 
 
+class SetupError(RuntimeError):
+    """Upload-Post refused the account itself (wrong profile name or API key), so
+    every post would fail the same way until the setup is fixed."""
+
+
+SETUP_CODES = ("profile_not_found", "invalid_api_key", "unauthorized")
+
+
 def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: list[str],
          idempotency_key: str, tiktok_privacy: str = "PUBLIC_TO_EVERYONE",
          scheduled_date: datetime | None = None, external_id: str = "") -> dict:
@@ -49,6 +57,9 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
                           timeout=600)
     body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
     if r.status_code >= 400:
+        code = str(body.get("error_code", "")) if isinstance(body, dict) else ""
+        if r.status_code in (401, 403) or code in SETUP_CODES:
+            raise SetupError(f"Upload-Post {r.status_code}: {body}")
         raise RuntimeError(f"Upload-Post {r.status_code}: {body}")
     return body
 

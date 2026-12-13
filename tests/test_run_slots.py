@@ -33,3 +33,13 @@ def test_cancelled_slot_opens_again_and_pending_jobs():
     assert run.done_slots(rows, "instagram") == {"2026-12-14#1"}
     assert [r["job_id"] for r in run.pending_jobs(rows, NOW)] == ["j1"]
     assert run.pending_jobs(rows, later + timedelta(minutes=1)) == []
+
+
+def test_setup_failures_dont_use_up_a_slot():
+    from autoposter.run import done_slots
+    bad = "failed: Upload-Post 400: {'error_code': 'profile_not_found'}"
+    rows = [{"platform": "youtube", "slot": "2026-12-13#1", "status": bad}] * 3
+    assert done_slots(rows, "youtube") == set()
+    rows.append({"platform": "youtube", "slot": "2026-12-13#1", "status": "failed: timeout"})
+    rows.append({"platform": "youtube", "slot": "2026-12-13#1", "status": "failed: timeout"})
+    assert done_slots(rows, "youtube") == {"2026-12-13#1"}

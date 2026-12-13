@@ -233,6 +233,13 @@ def load_log_rows(sheet) -> list[dict]:
     return out
 
 
+def setup_failure(status: str) -> bool:
+    """A failure caused by the Upload-Post account setup, not by the post itself.
+    These don't count toward giving up on a slot."""
+    return any(m in status for m in ("profile_not_found", "invalid_api_key", "unauthorized",
+                                       "Upload-Post 401", "Upload-Post 403"))
+
+
 def done_slots(rows: list[dict], platform: str, dry: bool = False) -> set[str]:
     """Slots that posted or are scheduled, or failed twice (so a broken post isn't
     retried forever). Test renders only count while testing, so going live
@@ -248,7 +255,7 @@ def done_slots(rows: list[dict], platform: str, dry: bool = False) -> set[str]:
         elif st == "cancelled":
             done.discard(r["slot"])
             fails.pop(r["slot"], None)
-        elif st.startswith("failed"):
+        elif st.startswith("failed") and not setup_failure(st):
             fails[r["slot"]] = fails.get(r["slot"], 0) + 1
             if fails[r["slot"]] >= 2:
                 done.add(r["slot"])
@@ -371,8 +378,14 @@ def main(argv: list[str]) -> int:
         hooks = load_hooks(sheet, font, styles)
         tags = load_tags(sheet)
         for platform, slot in due:
-            result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows,
-                              settings, rng, work, now, dry, out_dir, intros, styles)
+            try:
+                result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log,
+                                  rows, settings, rng, work, now, dry, out_dir, intros, styles)
+            except Exception as e:
+                if type(e).__name__ != "SetupError":
+                    raise
+                print(f"Stopped: Upload-Post refused the account setup, so nothing was posted. {e}")
+                return 1
             failures += result.startswith("failed")
     return 1 if failures else 0
 
@@ -421,7 +434,10 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         status = "skipped: " + "; ".join(problems)
     elif not dry:
         from . import uploadpost
-        key = hashlib.sha256(f"{slot.slot_id}-{platform}".encode()).hexdigest()[:32]
+        # A new key per attempt, so a retry after a failure isn't answered from the old one.
+        tries = sum(1 for r in rows if r["platform"] == platform and r["slot"] == slot.slot_id
+                    and r["status"].startswith("failed"))
+        key = hashlib.sha256(f"{slot.slot_id}-{platform}-{tries}".encode()).hexdigest()[:32]
         later = slot.when > now + SCHEDULE_AFTER
         try:
             resp = uploadpost.post(out, platform, cap["caption"], cap["youtube_title"],
@@ -433,6 +449,8 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
             status = "scheduled" if later else "sent"
             if later and not job_id:
                 status = f"failed: no job_id in {str(resp)[:150]}"
+        except uploadpost.SetupError:
+            raise  # every post would fail the same way, so stop the run
         except Exception as e:  # keep going with the other platforms
             status = f"failed: {str(e)[:200]}"
     if out_dir and os.path.exists(out):
