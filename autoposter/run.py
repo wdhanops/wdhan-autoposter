@@ -47,6 +47,7 @@ DEFAULTS = {
     "hook_full_share": "60",
     "hook_min_seconds": "3.5",
     "hook_max_seconds": "6",
+    "max_tags": "3",
 }
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
@@ -357,7 +358,7 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
             break
     song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
     cap = captions.build(clip.song, hook.text, platform, song_tags,
-                         clip_notes.get(clip.clip_id, ""), rng)
+                         clip_notes.get(clip.clip_id, ""), rng, int(num(settings, "max_tags")))
     status, request_id = "dry run", ""
     if problems:
         status = "skipped: " + "; ".join(problems)

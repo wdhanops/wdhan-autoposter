@@ -33,7 +33,7 @@ clips and hooks; everything else runs on its own.
   of the apps' buttons and captions, and every finished video is checked (size, sound, length) before
   posting. Hooks too long to fit on screen are flagged in the Hooks tab's Notes.
 - **Captions**: written per post by Claude (if an Anthropic key is set) or from
-  simple templates, with 3 to 5 hashtags from the Tags tab. Never lyrics.
+  simple templates, with up to 3 hashtags from the Tags tab (max_tags in Settings). Never lyrics.
 - **Posting**: through Upload-Post's API. Every attempt is written to the Log tab.
 
 ## Settings tab
@@ -50,6 +50,7 @@ clips and hooks; everything else runs on its own.
 | hook_full_share | 60 | percent of posts where the hook stays up the whole video |
 | hook_min_seconds | 3.5 | shortest time a timed hook stays up |
 | hook_max_seconds | 6 | longest time a timed hook stays up |
+| max_tags | 3 | hashtags on each post, picked at random from the Tags tab |
 
 ## One-time setup
 

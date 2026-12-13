@@ -57,18 +57,18 @@ def _model_caption(song: str, hook: str, platform: str, clip_notes: str) -> str 
     return text[:300] or None
 
 
-def pick_tags(tags: list[str], rng: random.Random, n_min: int = 3, n_max: int = 5) -> list[str]:
-    clean = [t if t.startswith("#") else f"#{t}" for t in (t.strip() for t in tags) if t]
-    if not clean:
+def pick_tags(tags: list[str], rng: random.Random, n: int = 3) -> list[str]:
+    clean = list(dict.fromkeys(t if t.startswith("#") else f"#{t}" for t in (t.strip() for t in tags) if t))
+    if not clean or n < 1:
         return []
-    return rng.sample(clean, k=min(len(clean), rng.randint(n_min, n_max)))
+    return rng.sample(clean, k=min(len(clean), n))
 
 
 def build(song: str, hook: str, platform: str, tags: list[str], clip_notes: str = "",
-          rng: random.Random | None = None) -> dict:
+          rng: random.Random | None = None, max_tags: int = 3) -> dict:
     rng = rng or random.Random()
     line = _model_caption(song, hook, platform, clip_notes) or rng.choice(FALLBACKS).format(song=song)
-    chosen = pick_tags(tags, rng)
+    chosen = pick_tags(tags, rng, max_tags)
     caption = (line + "\n\n" + " ".join(chosen)).strip()
     yt_title = f"{hook.strip()} | {song} by WD-HAN"
     if len(yt_title) > 90:
