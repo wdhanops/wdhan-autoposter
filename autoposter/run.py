@@ -42,8 +42,6 @@ DEFAULTS = {
     "window_start": "10:00",
     "window_end": "22:00",
     "timezone": "America/New_York",
-    "min_seconds": "10",
-    "max_seconds": "35",
     "tiktok_privacy": "PUBLIC_TO_EVERYONE",
     "intro_share": "40",
     "hook_full_share": "60",
@@ -333,15 +331,9 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     src = os.path.join(work, f"{clip.clip_id}.src")
     if not os.path.exists(src):
         google_io.download(gs, clip.clip_id, src)
-    # Earlier cuts of this clip, and this platform's last hook style, to steer away from.
-    used_starts = []
+    # This platform's last hook style, to steer away from.
     last_style = None
     for r in rows:
-        if r["clip_id"] == clip.clip_id and r["cut"]:
-            try:
-                used_starts.append(float(r["cut"].split("-")[0]))
-            except ValueError:
-                pass
         if r["platform"] == platform and r["style"]:
             last_style = r["style"]
     intro_row = choose_intro(list(intros), clip.song, rows, num(settings, "intro_share"), rng)
@@ -354,17 +346,15 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     out = os.path.join(work, f"{platform}-{slot.slot_id.replace('#', '-')}.mp4")
     problems = ["not rendered"]
     p = None
-    for _ in range(2):  # one retry with a different cut if the first fails the checks
+    for _ in range(2):  # one retry with a different look if the first fails the checks
         fitting = [st for st in (styles or render.STYLES) if render.hook_fits(hook.text, style=st)]
-        p = render.plan(src, used_starts, last_style, rng,
-                        num(settings, "min_seconds"), num(settings, "max_seconds"), intro,
+        p = render.plan(src, last_style, rng, intro,
                         fitting or None, num(settings, "hook_full_share"),
                         num(settings, "hook_min_seconds"), num(settings, "hook_max_seconds"))
         render.render(src, hook.text, out, p)
         problems = render.check_output(out, p.total)
         if not problems:
             break
-        used_starts.append(p.start)
     song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
     cap = captions.build(clip.song, hook.text, platform, song_tags,
                          clip_notes.get(clip.clip_id, ""), rng)

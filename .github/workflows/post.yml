@@ -35,7 +35,8 @@ jobs:
   post:
     # Stays off until the setup variables exist, so an unfinished setup sends no failure emails.
     if: vars.CONTROL_SHEET_ID != ''
-    runs-on: ubuntu-latest
+    # Pinned: newer images ship an ffmpeg that draws line breaks in hooks as a box.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

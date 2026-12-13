@@ -26,12 +26,11 @@ clips and hooks; everything else runs on its own.
   that fits on screen in it.
 - **Times**: each platform gets its own posting times each day, spread through
   the posting window and different every day (`autoposter/schedule.py`).
-- **Variety between posts**: each post uses a different section and length of
-  the clip, rotates hooks without repeating a pairing, and changes the hook's
-  look and position and whether it stays up or shows only for the opening seconds.
+- **Variety between posts**: clips are used whole, at the length they were
+  uploaded. Each post rotates hooks without repeating a pairing, and changes the
+  hook's look and position and whether it stays up or shows only for the opening seconds.
 - **Quality checks**: loudness set to -14 LUFS, short audio fades, text kept clear
-  of the apps' buttons and captions, cuts that are mostly black or near silent
-  are skipped, and every finished video is checked (size, sound, length) before
+  of the apps' buttons and captions, and every finished video is checked (size, sound, length) before
   posting. Hooks too long to fit on screen are flagged in the Hooks tab's Notes.
 - **Captions**: written per post by Claude (if an Anthropic key is set) or from
   simple templates, with 3 to 5 hashtags from the Tags tab. Never lyrics.
@@ -46,7 +45,6 @@ clips and hooks; everything else runs on its own.
 | platforms | tiktok,instagram,youtube | which accounts post; add facebook once a Page is connected |
 | window_start / window_end | 10:00 / 22:00 | posting window, 24-hour clock |
 | timezone | America/New_York | for the window |
-| min_seconds / max_seconds | 10 / 35 | cut length range |
 | tiktok_privacy | PUBLIC_TO_EVERYONE | SELF_ONLY for private testing |
 | intro_share | 40 | percent of posts that open with an intro; 0 turns intros off |
 | hook_full_share | 60 | percent of posts where the hook stays up the whole video |

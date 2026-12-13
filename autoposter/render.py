@@ -248,46 +248,11 @@ def _measure(src: str, start: float, length: float) -> tuple[float, float]:
     return black / max(length, 0.1), mean
 
 
-def plan_cut(src: str, used_starts: list[float], rng: random.Random,
-             min_s: float = 10, max_s: float = 35, tries: int = 5) -> tuple[float, float]:
-    """Pick a section and length. Sections used least on this clip come first,
-    and sections that are mostly black or near silent are skipped."""
-    total = duration(src)
-    if total <= min_s + 0.5:
-        return 0.0, total
-    best = None
-    for _ in range(tries):
-        length = rng.uniform(min_s, min(max_s, total))
-        latest = max(0.0, total - length)
-        # Split the possible starts into bins and favour bins used least.
-        n_bins = max(1, min(6, int(latest // 3) + 1))
-        width = latest / n_bins if n_bins else 0
-        counts = [0] * n_bins
-        for s in used_starts:
-            if width:
-                counts[min(n_bins - 1, int(s // width))] += 1
-        fewest = min(counts)
-        bins = [i for i, c in enumerate(counts) if c == fewest]
-        b = rng.choice(bins)
-        start = 0.0 if not width else rng.uniform(b * width, (b + 1) * width)
-        start = round(min(start, latest), 1)
-        black, mean = _measure(src, start, length)
-        if black < 0.25 and mean > -40:
-            return start, length
-        score = black - mean / 100
-        if best is None or score < best[0]:
-            best = (score, start, length)
-    return best[1], best[2]
-
-
-def plan(src: str, used_starts: list[float], last_style: str | None, rng: random.Random,
-         min_s: float, max_s: float, intro: Intro | None = None,
+def plan(src: str, last_style: str | None, rng: random.Random, intro: Intro | None = None,
          styles: list[Style] | None = None, full_share: float = 60,
          hook_min: float = 3.5, hook_max: float = 6.0) -> Plan:
-    if intro and not intro.own_sound:
-        # The song plays under the intro, so leave room for it in the section.
-        min_s, max_s = max(5.0, min_s - intro.seconds), max(6.0, max_s - intro.seconds)
-    start, length = plan_cut(src, used_starts, rng, min_s, max_s)
+    # Clips are used whole, at the length they were uploaded.
+    start, length = 0.0, duration(src)
     if intro and not intro.own_sound:
         length = min(length, max(1.0, duration(src) - start - intro.seconds))
     pool = styles or STYLES
