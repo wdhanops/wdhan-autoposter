@@ -26,6 +26,13 @@ clips and hooks; everything else runs on its own.
   that fits on screen in it.
 - **Times**: each platform gets its own posting times each day, spread through
   the posting window and different every day (`autoposter/schedule.py`).
+- **Scheduling ahead**: each run makes the videos for every open slot in the next
+  `schedule_ahead_hours` (48 by default) and hands them to Upload-Post with their
+  posting time, so posts go out on time even when GitHub's timer runs late or
+  rarely. Upcoming posts show in Upload-Post's calendar. Because of this, a change
+  to hooks, clips or tags shows up in posts made after the ones already booked.
+  Setting paused to yes cancels the booked posts that haven't gone out yet.
+  Test runs (DRY_RUN) only make the slot that's due now and never book anything.
 - **Variety between posts**: clips are used whole, at the length they were
   uploaded. Each post rotates hooks without repeating a pairing, and changes the
   hook's look and position and whether it stays up or shows only for the opening seconds.
@@ -47,7 +54,7 @@ clips and hooks; everything else runs on its own.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| paused | no | yes stops all posting |
+| paused | no | yes stops all posting and cancels booked posts |
 | posts_per_day | 3 | per platform, up to 10, capped at 2 per active clip |
 | platforms | tiktok,instagram,youtube | which accounts post; add facebook once a Page is connected |
 | window_start / window_end | 10:00 / 22:00 | posting window, 24-hour clock |
@@ -58,6 +65,7 @@ clips and hooks; everything else runs on its own.
 | hook_min_seconds | 3.5 | shortest time a timed hook stays up |
 | hook_max_seconds | 6 | longest time a timed hook stays up |
 | max_tags | 3 | hashtags on each post, picked at random from the Tags tab |
+| schedule_ahead_hours | 48 | how far ahead posts are made and booked in Upload-Post |
 | song_mix | (blank) | share of posts per song, e.g. `Lift Off 75, Wild Things 25`; blank alternates songs; songs left out aren't posted |
 
 ## One-time setup

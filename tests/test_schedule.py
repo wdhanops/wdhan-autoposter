@@ -46,3 +46,16 @@ def test_ramp_up_to_ten():
     slots = schedule.day_plan(date(2027, 2, 1), "tiktok", 10)
     assert len(slots) == 10
     assert len(schedule.day_plan(date(2027, 2, 1), "tiktok", 40)) == 10
+
+
+def test_upcoming_covers_the_next_two_days():
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from autoposter import schedule as S
+    now = _dt(2026, 12, 14, 9, 0, tzinfo=_tz.utc)   # 4 AM in New York
+    slots = S.upcoming(now, "instagram", 3, set())
+    assert slots == sorted(slots, key=lambda s: s.when)
+    assert all(now - _td(hours=2) <= s.when <= now + _td(hours=48) for s in slots)
+    days = {s.slot_id.split("#")[0] for s in slots}
+    assert {"2026-12-14", "2026-12-15"} <= days
+    handled = {s.slot_id for s in slots}
+    assert S.upcoming(now, "instagram", 3, handled) == []

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import requests
 
 API = "https://api.upload-post.com/api/uploadposts/post-analytics/{request_id}"
-LIVE = ("sent", "posted")
+LIVE = ("sent", "posted", "scheduled")
 FIRST_READ = timedelta(hours=2)
 FAST_UNTIL, FAST_EVERY = timedelta(days=3), timedelta(hours=6)
 SLOW_UNTIL, SLOW_EVERY = timedelta(days=30), timedelta(hours=24)
@@ -29,7 +29,7 @@ FIRM_POSTS = 5          # below this, a score is marked early
 
 STATS_COLS = ["posted", "platform", "song", "clip", "clip_id", "hook_id", "hook", "tags",
               "views", "likes", "comments", "shares", "saves", "link", "updated", "request_id",
-              "note"]
+              "note", "slot", "job_id"]
 NUM = ("views", "likes", "comments", "shares", "saves")
 
 
@@ -91,23 +91,52 @@ def _int(v: str) -> int | None:
         return None
 
 
-def build_stats(log_rows: list[dict], old: dict[tuple, dict], clip_names: dict[str, str],
-                now: datetime, reader, max_calls: int = MAX_CALLS) -> tuple[list[dict], int]:
-    """Merges the Log with earlier Stats rows, reading due posts with reader(request_id, platform)."""
-    out, calls = [], 0
+def live_posts(log_rows: list[dict]) -> list[dict]:
+    """The latest Log row for each post, keeping ones that went out or are booked to."""
+    latest = {}
     for r in log_rows:
-        if r.get("status") not in LIVE or not r.get("request_id"):
-            continue
-        k = (r["request_id"], r["platform"])
+        latest[(r.get("platform"), r.get("slot") or r.get("time"))] = r
+    return [r for r in latest.values()
+            if r.get("status") in LIVE and (r.get("request_id") or r.get("job_id"))]
+
+
+def build_stats(log_rows: list[dict], old: dict[tuple, dict], clip_names: dict[str, str],
+                now: datetime, reader, max_calls: int = MAX_CALLS,
+                resolver=None) -> tuple[list[dict], int]:
+    """Merges the Log with earlier Stats rows, reading due posts with reader(request_id, platform).
+
+    A scheduled post only gets its request_id once it has gone out; resolver(job_id, platform)
+    looks that up from Upload-Post's history."""
+    out, calls = [], 0
+    for r in live_posts(log_rows):
+        k = (r["platform"], r.get("slot") or r["time"])
+        when = r.get("post_when") or r["when"]
         row = dict(old.get(k) or {})
-        row.update({"posted": r["time"], "platform": r["platform"], "song": r["song"],
-                    "clip": clip_names.get(r["clip_id"], r["clip_id"]), "clip_id": r["clip_id"],
-                    "hook_id": r["hook_id"], "hook": r["hook"],
-                    "tags": " ".join(tags_of(r["caption"])), "request_id": r["request_id"]})
+        row.update({"posted": r.get("post_at") or r["time"], "platform": r["platform"],
+                    "song": r["song"], "clip": clip_names.get(r["clip_id"], r["clip_id"]),
+                    "clip_id": r["clip_id"], "hook_id": r["hook_id"], "hook": r["hook"],
+                    "tags": " ".join(tags_of(r["caption"])), "slot": k[1],
+                    "job_id": r.get("job_id", "")})
+        row["request_id"] = r.get("request_id") or row.get("request_id", "")
         updated = _parse(row.get("updated", ""))
-        if calls < max_calls and due(r["when"], updated, now):
+        if not row["request_id"]:
+            # Scheduled: look it up once it should have gone out.
+            if (resolver and calls < max_calls and now - when >= timedelta(minutes=30)
+                    and due(when, updated, now)):
+                calls += 1
+                found = resolver(row["job_id"], r["platform"])
+                row["request_id"] = found.get("request_id", "")
+                row["link"] = found.get("link") or row.get("link", "")
+                row["note"] = found.get("note", "")
+                if not row["request_id"]:
+                    row["updated"] = now.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    updated = _parse(row["updated"])
+            if not row["request_id"]:
+                out.append(row)
+                continue
+        if calls < max_calls and due(when, updated, now):
             calls += 1
-            got = reader(r["request_id"], r["platform"])
+            got = reader(row["request_id"], r["platform"])
             for name in NUM:
                 v = got["metrics"].get(name)
                 if v is not None:
@@ -171,13 +200,13 @@ def scoreboard(stats: list[dict], now: datetime) -> list[list]:
 def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
     """Updates the Stats and Scoreboard tabs. Never stops a posting run."""
     key = os.environ.get("UPLOADPOST_API_KEY", "")
-    if not key or not any(r.get("status") in LIVE and r.get("request_id") for r in log_rows):
+    if not key or not live_posts(log_rows):
         return
     old = {}
     for r in sheet.rows("Stats"):
         r = r + [""] * (len(STATS_COLS) - len(r))
         d = dict(zip(STATS_COLS, r))
-        old[(d["request_id"], d["platform"])] = d
+        old[(d["platform"], d["slot"] or d["posted"])] = d
     clip_names = {r[0]: r[1] for r in sheet.rows("Clips") if len(r) > 1}
 
     def reader(rid, platform):
@@ -188,8 +217,23 @@ def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
         except Exception as e:  # one bad read shouldn't stop the others
             return {"metrics": {}, "link": "", "note": f"read failed: {type(e).__name__}"}
 
+    def resolver(job_id, platform):
+        from . import uploadpost
+        try:
+            items = [i for i in uploadpost.history(job_id) if i.get("platform") == platform]
+        except RuntimeError:
+            raise
+        except Exception as e:
+            return {"note": f"lookup failed: {type(e).__name__}"}
+        ok = [i for i in items if i.get("success")]
+        if ok:
+            return {"request_id": ok[0].get("request_id") or "", "link": ok[0].get("post_url") or ""}
+        if items:
+            return {"note": str(items[0].get("error_message") or "didn't publish")[:200]}
+        return {"note": "not published yet"}
+
     try:
-        stats, calls = build_stats(log_rows, old, clip_names, now, reader)
+        stats, calls = build_stats(log_rows, old, clip_names, now, reader, resolver=resolver)
     except RuntimeError as e:
         print(f"Stats: {e}; trying again next run.")
         return

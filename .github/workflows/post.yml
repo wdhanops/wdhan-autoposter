@@ -1,8 +1,8 @@
 name: Post clips
 on:
   schedule:
-    # Checks every 30 minutes. Most checks find nothing due and stop in under a
-    # minute; the actual posting times come from the plan in schedule.py.
+    # Checks every 30 minutes. Each run books the next two days of posts in
+    # Upload-Post, so a late or skipped run doesn't cost a post.
     - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
@@ -37,7 +37,7 @@ jobs:
     if: vars.CONTROL_SHEET_ID != ''
     # Pinned: newer images ship an ffmpeg that draws line breaks in hooks as a box.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

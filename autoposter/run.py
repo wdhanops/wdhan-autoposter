@@ -30,7 +30,7 @@ import random
 import shutil
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import captions, google_io, picker, render, schedule, stats
 
@@ -49,11 +49,14 @@ DEFAULTS = {
     "hook_max_seconds": "6",
     "max_tags": "3",
     "song_mix": "",
+    "schedule_ahead_hours": "48",
 }
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
-            "status", "request_id", "slot", "cut", "style", "intro"]
-DONE = ("sent", "posted", "dry run")
+            "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
+LIVE_DONE = ("sent", "posted", "scheduled")
+DONE = LIVE_DONE + ("dry run",)
+SCHEDULE_AFTER = timedelta(minutes=20)  # slots further off than this go to Upload-Post's calendar
 
 
 def yes(v: str) -> bool:
@@ -223,24 +226,43 @@ def load_log_rows(sheet) -> list[dict]:
         r = r + [""] * (len(LOG_COLS) - len(r))
         row = dict(zip(LOG_COLS, r))
         row["when"] = google_io.parse_time(row["time"])
+        # When the post goes out: its scheduled time, or when it was sent.
+        row["post_when"] = google_io.parse_time(row["post_at"]) or row["when"]
         if row["when"]:
             out.append(row)
     return out
 
 
-def done_slots(rows: list[dict], platform: str) -> set[str]:
-    """Slots that posted, or failed twice (so a broken post isn't retried forever)."""
+def done_slots(rows: list[dict], platform: str, dry: bool = False) -> set[str]:
+    """Slots that posted or are scheduled, or failed twice (so a broken post isn't
+    retried forever). Test renders only count while testing, so going live
+    doesn't skip the slots a test already used. A cancelled slot is open again."""
     done, fails = set(), {}
+    finished = DONE if dry else LIVE_DONE
     for r in rows:
         if r["platform"] != platform or not r["slot"]:
             continue
-        if r["status"] in DONE or r["status"].startswith("skipped"):
+        st = r["status"]
+        if st in finished or st.startswith("skipped"):
             done.add(r["slot"])
-        elif r["status"].startswith("failed"):
+        elif st == "cancelled":
+            done.discard(r["slot"])
+            fails.pop(r["slot"], None)
+        elif st.startswith("failed"):
             fails[r["slot"]] = fails.get(r["slot"], 0) + 1
             if fails[r["slot"]] >= 2:
                 done.add(r["slot"])
     return done
+
+
+def pending_jobs(rows: list[dict], now: datetime) -> list[dict]:
+    """Scheduled posts that haven't gone out yet and weren't cancelled."""
+    latest = {}
+    for r in rows:
+        if r["slot"]:
+            latest[(r["platform"], r["slot"])] = r
+    return [r for r in latest.values()
+            if r["status"] == "scheduled" and r["job_id"] and r["post_when"] > now]
 
 
 def per_day(settings: dict, n_clips: int) -> int:
@@ -251,18 +273,38 @@ def per_day(settings: dict, n_clips: int) -> int:
 
 
 def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
-            force: bool) -> dict[str, schedule.Slot]:
+            force: bool, dry: bool = False) -> list[tuple[str, schedule.Slot]]:
+    """(platform, slot) pairs to make now, earliest first. Live, that's every open slot
+    in the next schedule_ahead_hours; in a test, only slots due now (one per platform)."""
     platforms = [p.strip().lower() for p in settings["platforms"].split(",") if p.strip()]
     if force:
-        return {p: schedule.Slot(f"manual-{now:%Y%m%dT%H%M}", now) for p in platforms}
+        return [(p, schedule.Slot(f"manual-{now:%Y%m%dT%H%M}", now)) for p in platforms]
     n = per_day(settings, n_clips)
-    due = {}
+    ahead = timedelta(hours=0 if dry else max(0.0, num(settings, "schedule_ahead_hours")))
+    due = []
     for p in platforms:
-        s = schedule.due_slot(now, p, n, done_slots(rows, p), settings["timezone"],
-                              settings["window_start"], settings["window_end"])
-        if s:
-            due[p] = s
-    return due
+        slots = schedule.upcoming(now, p, n, done_slots(rows, p, dry), settings["timezone"],
+                                  settings["window_start"], settings["window_end"], ahead)
+        due += [(p, s) for s in (slots[:1] if dry else slots)]
+    return sorted(due, key=lambda ps: ps[1].when)
+
+
+def cancel_pending(sheet, rows: list[dict], now: datetime) -> None:
+    """While paused, takes scheduled posts back out of Upload-Post's calendar."""
+    if not os.environ.get("UPLOADPOST_API_KEY"):
+        return
+    from . import uploadpost
+    for r in pending_jobs(rows, now):
+        try:
+            uploadpost.cancel(r["job_id"])
+        except Exception as e:
+            print(f"Couldn't cancel {r['platform']} {r['slot']}: {e}")
+            continue
+        sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), r["platform"], r["clip_id"],
+                              r["hook_id"], r["song"], r["hook"], r["caption"], "cancelled",
+                              "", r["slot"], r["cut"], r["style"], r["intro"], r["job_id"],
+                              r["post_at"]]])
+        print(f"Cancelled {r['platform']} {r['slot']} (paused)")
 
 
 def write_output(name: str, value: str) -> None:
@@ -287,6 +329,11 @@ def main(argv: list[str]) -> int:
         except Exception as e:  # stats must never stop posting
             print(f"Stats skipped: {type(e).__name__}: {e}")
     if yes(settings["paused"]):
+        if not dry:
+            try:
+                cancel_pending(sheet, load_log_rows(sheet), now)
+            except Exception as e:
+                print(f"Cancelling scheduled posts failed: {e}")
         print("Paused in the Settings tab; nothing posted.")
         write_output("due", "false")
         return 0
@@ -294,8 +341,8 @@ def main(argv: list[str]) -> int:
     rows = load_log_rows(sheet)
     if check_only:
         clips, _ = load_clips(sheet)
-        due = due_now(settings, rows, len(clips), now, force)
-        print("Due:", ", ".join(f"{p} {s.slot_id}" for p, s in due.items()) or "nothing")
+        due = due_now(settings, rows, len(clips), now, force, dry)
+        print("Due:", ", ".join(f"{p} {s.slot_id}" for p, s in due) or "nothing")
         write_output("due", "true" if due else "false")
         return 0
 
@@ -306,13 +353,14 @@ def main(argv: list[str]) -> int:
         intros = load_intros(sheet)
     font = render.find_font()
     clips, clip_notes = load_clips(sheet)
-    due = due_now(settings, rows, len(clips), now, force)
+    due = due_now(settings, rows, len(clips), now, force, dry)
     if not due:
         print("Nothing due.")
         return 0
 
-    log = [picker.LogEntry(r["when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
-           for r in rows if r["status"] in DONE]
+    counted = DONE if dry else LIVE_DONE
+    log = [picker.LogEntry(r["post_when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
+           for r in rows if r["status"] in counted]
     rng = random.Random()
     out_dir = os.environ.get("OUTPUT_DIR")
     failures = 0
@@ -322,7 +370,7 @@ def main(argv: list[str]) -> int:
         styles = load_styles(sheet, fonts) or list(render.STYLES)
         hooks = load_hooks(sheet, font, styles)
         tags = load_tags(sheet)
-        for platform, slot in due.items():
+        for platform, slot in due:
             result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows,
                               settings, rng, work, now, dry, out_dir, intros, styles)
             failures += result.startswith("failed")
@@ -331,7 +379,8 @@ def main(argv: list[str]) -> int:
 
 def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows, settings,
              rng, work, now, dry, out_dir, intros=(), styles=None) -> str:
-    choice = picker.pick(platform, clips, hooks, log, now=now, rng=rng,
+    post_at = max(now, slot.when)
+    choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
                          mix=picker.parse_mix(settings.get("song_mix", "")) or None)
     if not choice:
         print(f"{platform}: no clip and hook pair available")
@@ -367,16 +416,23 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
     cap = captions.build(clip.song, hook.text, platform, song_tags,
                          clip_notes.get(clip.clip_id, ""), rng, int(num(settings, "max_tags")))
-    status, request_id = "dry run", ""
+    status, request_id, job_id = "dry run", "", ""
     if problems:
         status = "skipped: " + "; ".join(problems)
     elif not dry:
         from . import uploadpost
         key = hashlib.sha256(f"{slot.slot_id}-{platform}".encode()).hexdigest()[:32]
+        later = slot.when > now + SCHEDULE_AFTER
         try:
             resp = uploadpost.post(out, platform, cap["caption"], cap["youtube_title"],
-                                   cap["youtube_tags"], key, settings["tiktok_privacy"])
-            status, request_id = "sent", str(resp.get("request_id", ""))
+                                   cap["youtube_tags"], key, settings["tiktok_privacy"],
+                                   scheduled_date=slot.when if later else None,
+                                   external_id=f"{platform}-{slot.slot_id}")
+            request_id = str(resp.get("request_id") or "")
+            job_id = str(resp.get("job_id") or "")
+            status = "scheduled" if later else "sent"
+            if later and not job_id:
+                status = f"failed: no job_id in {str(resp)[:150]}"
         except Exception as e:  # keep going with the other platforms
             status = f"failed: {str(e)[:200]}"
     if out_dir and os.path.exists(out):
@@ -386,10 +442,11 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), platform, clip.clip_id,
                           hook.hook_id, clip.song, hook.text, cap["caption"], status,
                           request_id, slot.slot_id, cut, p.style.name if p else "",
-                          intro_row["id"] if intro_row else ""]])
+                          intro_row["id"] if intro_row else "", job_id,
+                          post_at.strftime("%Y-%m-%dT%H:%M:%S%z")]])
     if status in DONE:
-        log.append(picker.LogEntry(now, platform, clip.clip_id, hook.hook_id, clip.song))
-    rows.append({"when": now, "intro": intro_row["id"] if intro_row else "",
+        log.append(picker.LogEntry(post_at, platform, clip.clip_id, hook.hook_id, clip.song))
+    rows.append({"when": now, "post_when": post_at, "intro": intro_row["id"] if intro_row else "",
                  "platform": platform, "clip_id": clip.clip_id, "cut": cut,
                  "style": p.style.name if p else "", "slot": slot.slot_id, "status": status})
     print(f"{platform} {slot.slot_id}: {clip.song} / {hook.hook_id} / {p.describe() if p else ''}"

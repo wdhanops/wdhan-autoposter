@@ -2,19 +2,28 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
 import requests
 
-API = "https://api.upload-post.com/api/upload"
+BASE = "https://api.upload-post.com/api"
+API = f"{BASE}/upload"
 
 
 def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: list[str],
-         idempotency_key: str, tiktok_privacy: str = "PUBLIC_TO_EVERYONE") -> dict:
+         idempotency_key: str, tiktok_privacy: str = "PUBLIC_TO_EVERYONE",
+         scheduled_date: datetime | None = None, external_id: str = "") -> dict:
+    """Posts now, or at scheduled_date (UTC) when given. A scheduled post answers with a job_id."""
     data: list[tuple[str, str]] = [
         ("user", os.environ["UPLOADPOST_USER"]),
         ("platform[]", platform),
         ("async_upload", "true"),
     ]
+    if scheduled_date:
+        data.append(("scheduled_date",
+                     scheduled_date.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    if external_id:
+        data.append(("external_id", external_id))
     if platform == "tiktok":
         data += [("title", caption), ("tiktok_title", caption), ("privacy_level", tiktok_privacy)]
     elif platform == "instagram":
@@ -42,3 +51,25 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
     if r.status_code >= 400:
         raise RuntimeError(f"Upload-Post {r.status_code}: {body}")
     return body
+
+
+def _headers() -> dict:
+    return {"Authorization": f"Apikey {os.environ['UPLOADPOST_API_KEY']}"}
+
+
+def cancel(job_id: str) -> None:
+    """Cancels a scheduled post that hasn't gone out yet."""
+    r = requests.delete(f"{BASE}/uploadposts/schedule/{job_id}", headers=_headers(), timeout=60)
+    if r.status_code not in (200, 204, 404):
+        raise RuntimeError(f"Upload-Post {r.status_code}: {r.text[:200]}")
+
+
+def history(job_id: str) -> list[dict]:
+    """What a scheduled job published: one item per platform, with request_id and post_url."""
+    r = requests.get(f"{BASE}/uploadposts/history", headers=_headers(),
+                     params={"job_id": job_id, "limit": 10}, timeout=60)
+    if r.status_code == 429:
+        raise RuntimeError("rate limited")
+    r.raise_for_status()
+    j = r.json()
+    return j.get("history") or j.get("items") or j.get("data") or j.get("uploads") or []

@@ -11,7 +11,7 @@ def log_row(hours_ago, platform, rid, clip="c1", hook="H001", text="Rock got lou
     return {"time": when.strftime("%Y-%m-%dT%H:%M:%S%z"), "when": when, "platform": platform,
             "clip_id": clip, "hook_id": hook, "song": "Lift Off", "hook": text,
             "caption": f"Lift Off by WD-HAN. Full song out now.\n\n{tags}", "status": status,
-            "request_id": rid}
+            "request_id": rid, "slot": f"slot-{rid or 'dry'}-{hours_ago}"}
 
 
 def test_tags_of_reads_last_paragraph_only():
@@ -98,3 +98,30 @@ def test_refresh_does_nothing_in_dry_runs(monkeypatch):
     sheet = FakeSheet()
     stats.refresh(sheet, [log_row(30, "instagram", "", status="dry run")], NOW)
     assert "Stats" not in sheet.tabs
+
+
+def test_scheduled_post_is_looked_up_once_it_has_gone_out():
+    r = log_row(30, "instagram", "")
+    r.update(status="scheduled", job_id="job1", post_at=r["time"], post_when=r["when"])
+    future = log_row(-5, "youtube", "")
+    future.update(status="scheduled", job_id="job2", post_at=future["time"],
+                  post_when=future["when"])
+    looked = []
+
+    def resolver(job, p):
+        looked.append(job)
+        return {"request_id": "req9", "link": "https://ig"}
+    out, n = stats.build_stats([r, future], {}, {}, NOW,
+                               lambda rid, p: {"metrics": {"views": 42}, "link": "", "note": ""},
+                               resolver=resolver)
+    assert looked == ["job1"] and n == 2
+    got = {o["job_id"]: o for o in out}
+    assert got["job1"]["request_id"] == "req9" and got["job1"]["views"] == 42
+    assert got["job2"]["request_id"] == "" and "views" not in got["job2"]
+
+
+def test_cancelled_post_is_left_out():
+    r = log_row(30, "instagram", "")
+    r.update(status="scheduled", job_id="job1")
+    c = dict(r, status="cancelled")
+    assert stats.live_posts([r, c]) == []

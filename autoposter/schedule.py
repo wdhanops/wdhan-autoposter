@@ -71,3 +71,22 @@ def due_slot(now: datetime, platform: str, per_day: int, posted: set[str],
             if s.when <= now <= s.when + grace:
                 return s
     return None
+
+
+def upcoming(now: datetime, platform: str, per_day: int, handled: set[str],
+             tz: str = "America/New_York", window_start: str = "10:00",
+             window_end: str = "22:00", ahead: timedelta = timedelta(hours=48),
+             grace: timedelta = timedelta(hours=2)) -> list[Slot]:
+    """Every slot from `grace` ago to `ahead` from now that hasn't been handled, earliest first.
+
+    Slots already due are posted straight away; later ones are handed to Upload-Post
+    with their posting time, so posting doesn't depend on how often this runs.
+    """
+    local_today = now.astimezone(ZoneInfo(tz)).date()
+    out = []
+    for d in range(-1, ahead.days + 2):
+        for s in day_plan(local_today + timedelta(days=d), platform, per_day, tz,
+                          window_start, window_end):
+            if s.slot_id not in handled and now - grace <= s.when <= now + ahead:
+                out.append(s)
+    return sorted(out, key=lambda s: s.when)
