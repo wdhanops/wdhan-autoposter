@@ -43,3 +43,42 @@ def test_setup_failures_dont_use_up_a_slot():
     rows.append({"platform": "youtube", "slot": "2026-12-13#1", "status": "failed: timeout"})
     rows.append({"platform": "youtube", "slot": "2026-12-13#1", "status": "failed: timeout"})
     assert done_slots(rows, "youtube") == {"2026-12-13#1"}
+
+
+def test_trial_reels_get_their_own_slots_only_when_set_up():
+    from datetime import datetime, timezone
+    from autoposter.run import DEFAULTS, due_now, TRIAL
+    s = dict(DEFAULTS, platforms="instagram,youtube", posts_per_day="3")
+    now = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+    off = due_now(s, [], 10, now, False)
+    assert {p for p, _ in off} == {"instagram", "youtube"}
+    s.update(trial_reels_profile="wdhan main", trial_reels_per_day="2")
+    on = due_now(s, [], 10, now, False)
+    assert sum(1 for p, _ in on if p == TRIAL) == 4  # 2 a day for two days
+    assert sum(1 for p, _ in on if p == "instagram") == 6
+
+
+def test_trial_reel_is_sent_as_instagram_with_share_mode(monkeypatch, tmp_path):
+    from autoposter import uploadpost
+    sent = {}
+
+    class R:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            return {"success": True, "request_id": "r1"}
+
+    def fake_post(url, headers, data, files, timeout):
+        sent["data"] = data
+        return R()
+    monkeypatch.setattr(uploadpost.requests, "post", fake_post)
+    monkeypatch.setenv("UPLOADPOST_API_KEY", "k")
+    monkeypatch.setenv("UPLOADPOST_USER", "default")
+    v = tmp_path / "v.mp4"
+    v.write_bytes(b"x")
+    uploadpost.post(str(v), uploadpost.TRIAL, "cap", "t", [], "key",
+                    user="wdhan main", share_mode="never")
+    d = dict(sent["data"])
+    assert d["user"] == "wdhan main" and d["platform[]"] == "instagram"
+    assert d["share_mode"] == "TRIAL_REELS_DONT_SHARE_TO_FOLLOWERS"

@@ -67,6 +67,9 @@ clips and hooks; everything else runs on its own.
 | max_tags | 3 | hashtags on each post, picked at random from the Tags tab |
 | schedule_ahead_hours | 48 | how far ahead posts are made and booked in Upload-Post |
 | song_mix | (blank) | share of posts per song, e.g. `Lift Off 75, Wild Things 25`; blank alternates songs; songs left out aren't posted |
+| trial_reels_profile | (blank) | Upload-Post profile name holding the band's main Instagram; when set, trial reels post there (shows as `instagram_trial` in the Log) |
+| trial_reels_per_day | 3 | trial reels a day on the main Instagram |
+| trial_reels_share | if liked | `if liked` lets Instagram share a trial reel with followers when it does well; `never` keeps them off followers' feeds |
 
 ## One-time setup
 

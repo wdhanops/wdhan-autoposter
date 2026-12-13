@@ -211,7 +211,8 @@ def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
 
     def reader(rid, platform):
         try:
-            return fetch(rid, platform, key)
+            from .uploadpost import api_platform
+            return fetch(rid, api_platform(platform), key)
         except RuntimeError:
             raise
         except Exception as e:  # one bad read shouldn't stop the others
@@ -220,7 +221,8 @@ def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
     def resolver(job_id, platform):
         from . import uploadpost
         try:
-            items = [i for i in uploadpost.history(job_id) if i.get("platform") == platform]
+            items = [i for i in uploadpost.history(job_id)
+                     if i.get("platform") == uploadpost.api_platform(platform)]
         except RuntimeError:
             raise
         except Exception as e:

@@ -10,6 +10,19 @@ BASE = "https://api.upload-post.com/api"
 API = f"{BASE}/upload"
 
 
+# Trial reels on the band's main Instagram, sent through their own Upload-Post profile.
+TRIAL = "instagram_trial"
+SHARE_MODES = {
+    "if liked": "TRIAL_REELS_SHARE_TO_FOLLOWERS_IF_LIKED",
+    "never": "TRIAL_REELS_DONT_SHARE_TO_FOLLOWERS",
+}
+
+
+def api_platform(platform: str) -> str:
+    """The platform name Upload-Post knows (trial reels are Instagram posts)."""
+    return "instagram" if platform == TRIAL else platform
+
+
 class SetupError(RuntimeError):
     """Upload-Post refused the account itself (wrong profile name or API key), so
     every post would fail the same way until the setup is fixed."""
@@ -20,13 +33,20 @@ SETUP_CODES = ("profile_not_found", "invalid_api_key", "unauthorized")
 
 def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: list[str],
          idempotency_key: str, tiktok_privacy: str = "PUBLIC_TO_EVERYONE",
-         scheduled_date: datetime | None = None, external_id: str = "") -> dict:
-    """Posts now, or at scheduled_date (UTC) when given. A scheduled post answers with a job_id."""
+         scheduled_date: datetime | None = None, external_id: str = "",
+         user: str = "", share_mode: str = "") -> dict:
+    """Posts now, or at scheduled_date (UTC) when given. A scheduled post answers with a job_id.
+    Trial reels go to `user` (the main account's profile) with an Instagram share_mode."""
+    trial = platform == TRIAL
+    platform = api_platform(platform)
     data: list[tuple[str, str]] = [
-        ("user", os.environ["UPLOADPOST_USER"]),
+        ("user", user or os.environ["UPLOADPOST_USER"]),
         ("platform[]", platform),
         ("async_upload", "true"),
     ]
+    if trial:
+        data.append(("share_mode", SHARE_MODES.get(share_mode.strip().lower(),
+                                                   SHARE_MODES["if liked"])))
     if scheduled_date:
         data.append(("scheduled_date",
                      scheduled_date.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))

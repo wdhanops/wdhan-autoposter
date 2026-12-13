@@ -50,7 +50,11 @@ DEFAULTS = {
     "max_tags": "3",
     "song_mix": "",
     "schedule_ahead_hours": "48",
+    "trial_reels_profile": "",
+    "trial_reels_per_day": "3",
+    "trial_reels_share": "if liked",
 }
+TRIAL = "instagram_trial"  # trial reels on the main Instagram (see uploadpost.TRIAL)
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
             "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
@@ -272,10 +276,10 @@ def pending_jobs(rows: list[dict], now: datetime) -> list[dict]:
             if r["status"] == "scheduled" and r["job_id"] and r["post_when"] > now]
 
 
-def per_day(settings: dict, n_clips: int) -> int:
+def per_day(settings: dict, n_clips: int, key: str = "posts_per_day") -> int:
     """Posts per platform per day: the setting, capped at 10, and at two per
     active clip so a small pool isn't stretched too thin."""
-    want = int(num(settings, "posts_per_day"))
+    want = int(num(settings, key))
     return max(0, min(want, schedule.MAX_PER_DAY, max(1, 2 * n_clips)))
 
 
@@ -284,12 +288,14 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
     """(platform, slot) pairs to make now, earliest first. Live, that's every open slot
     in the next schedule_ahead_hours; in a test, only slots due now (one per platform)."""
     platforms = [p.strip().lower() for p in settings["platforms"].split(",") if p.strip()]
+    if settings.get("trial_reels_profile", "").strip():
+        platforms.append(TRIAL)
     if force:
         return [(p, schedule.Slot(f"manual-{now:%Y%m%dT%H%M}", now)) for p in platforms]
-    n = per_day(settings, n_clips)
     ahead = timedelta(hours=0 if dry else max(0.0, num(settings, "schedule_ahead_hours")))
     due = []
     for p in platforms:
+        n = per_day(settings, n_clips, "trial_reels_per_day" if p == TRIAL else "posts_per_day")
         slots = schedule.upcoming(now, p, n, done_slots(rows, p, dry), settings["timezone"],
                                   settings["window_start"], settings["window_end"], ahead)
         due += [(p, s) for s in (slots[:1] if dry else slots)]
@@ -427,7 +433,8 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         if not problems:
             break
     song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
-    cap = captions.build(clip.song, hook.text, platform, song_tags,
+    cap = captions.build(clip.song, hook.text, "instagram" if platform == TRIAL else platform,
+                         song_tags,
                          clip_notes.get(clip.clip_id, ""), rng, int(num(settings, "max_tags")))
     status, request_id, job_id = "dry run", "", ""
     if problems:
@@ -443,7 +450,10 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
             resp = uploadpost.post(out, platform, cap["caption"], cap["youtube_title"],
                                    cap["youtube_tags"], key, settings["tiktok_privacy"],
                                    scheduled_date=slot.when if later else None,
-                                   external_id=f"{platform}-{slot.slot_id}")
+                                   external_id=f"{platform}-{slot.slot_id}",
+                                   **({"user": settings["trial_reels_profile"].strip(),
+                                       "share_mode": settings.get("trial_reels_share", "")}
+                                      if platform == TRIAL else {}))
             request_id = str(resp.get("request_id") or "")
             job_id = str(resp.get("job_id") or "")
             status = "scheduled" if later else "sent"
