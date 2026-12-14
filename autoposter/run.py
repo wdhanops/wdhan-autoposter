@@ -383,15 +383,24 @@ def main(argv: list[str]) -> int:
         styles = load_styles(sheet, fonts) or list(render.STYLES)
         hooks = load_hooks(sheet, font, styles)
         tags = load_tags(sheet)
+        # The clips accounts share one Upload-Post profile and trial reels use another,
+        # so a setup problem on one doesn't stop the other.
+        blocked = set()
         for platform, slot in due:
+            group = TRIAL if platform == TRIAL else "clips"
+            if group in blocked:
+                continue
             try:
                 result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log,
                                   rows, settings, rng, work, now, dry, out_dir, intros, styles)
             except Exception as e:
                 if type(e).__name__ != "SetupError":
                     raise
-                print(f"Stopped: Upload-Post refused the account setup, so nothing was posted. {e}")
-                return 1
+                who = "trial reels profile" if group == TRIAL else "clips profile"
+                print(f"Stopped posting to the {who}: Upload-Post refused its setup. {e}")
+                blocked.add(group)
+                failures += 1
+                continue
             failures += result.startswith("failed")
     return 1 if failures else 0
 
