@@ -82,3 +82,50 @@ def test_trial_reel_is_sent_as_instagram_with_share_mode(monkeypatch, tmp_path):
     d = dict(sent["data"])
     assert d["user"] == "wdhan main" and d["platform[]"] == "instagram"
     assert d["share_mode"] == "TRIAL_REELS_DONT_SHARE_TO_FOLLOWERS"
+
+
+def _reel(platform, slot, status, when):
+    return {"platform": platform, "slot": slot, "status": status, "post_when": when,
+            "when": when, "clip_id": "c", "hook_id": "H1", "song": "Lift Off", "hook": "h",
+            "caption": "cap", "cut": "0.0-20.0", "style": "Outline top"}
+
+
+def test_stories_follow_upcoming_reels_once():
+    from datetime import datetime, timedelta, timezone
+    from autoposter.run import DEFAULTS, stories_due
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    rows = [_reel("instagram", "2026-12-14#1", "scheduled", now + timedelta(hours=3)),
+            _reel("facebook", "2026-12-14#1", "scheduled", now + timedelta(hours=4)),
+            _reel("youtube", "2026-12-14#1", "scheduled", now + timedelta(hours=5)),
+            _reel("instagram", "2026-12-13#3", "sent", now - timedelta(hours=10))]
+    s = dict(DEFAULTS)
+    assert stories_due(s, rows, now) == []  # off until the setting names platforms
+    s["stories"] = "instagram,facebook"
+    due = stories_due(s, rows, now)
+    assert [(r["platform"], r["slot"]) for r in due] == [("instagram", "2026-12-14#1"),
+                                                         ("facebook", "2026-12-14#1")]
+    rows.append(_reel("instagram_story", "2026-12-14#1", "scheduled", now + timedelta(hours=3)))
+    assert [r["platform"] for r in stories_due(s, rows, now)] == ["facebook"]
+
+
+def test_story_is_sent_with_story_type(monkeypatch, tmp_path):
+    from autoposter import uploadpost
+    sent = []
+
+    class R:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            return {"success": True, "request_id": "r1"}
+
+    monkeypatch.setattr(uploadpost.requests, "post",
+                        lambda url, headers, data, files, timeout: sent.append(dict(data)) or R())
+    monkeypatch.setenv("UPLOADPOST_API_KEY", "k")
+    monkeypatch.setenv("UPLOADPOST_USER", "default")
+    v = tmp_path / "v.mp4"
+    v.write_bytes(b"x")
+    uploadpost.post(str(v), "instagram_story", "cap", "", [], "k1")
+    uploadpost.post(str(v), "facebook_story", "cap", "", [], "k2")
+    assert sent[0]["platform[]"] == "instagram" and sent[0]["media_type"] == "STORIES"
+    assert sent[1]["platform[]"] == "facebook" and sent[1]["facebook_media_type"] == "STORIES"

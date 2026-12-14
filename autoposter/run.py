@@ -53,7 +53,10 @@ DEFAULTS = {
     "trial_reels_profile": "",
     "trial_reels_per_day": "3",
     "trial_reels_share": "if liked",
+    "stories": "",
 }
+STORY = "_story"
+STORY_PLATFORMS = ("instagram", "facebook")
 TRIAL = "instagram_trial"  # trial reels on the main Instagram (see uploadpost.TRIAL)
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
@@ -302,6 +305,77 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
     return sorted(due, key=lambda ps: ps[1].when)
 
 
+def stories_due(settings: dict, rows: list[dict], now: datetime) -> list[dict]:
+    """Reels on the clips Instagram and Facebook that should also go out as a story
+    and haven't yet. Only reels still to come (or just sent) get one."""
+    want = [p.strip().lower() for p in settings.get("stories", "").split(",")
+            if p.strip().lower() in STORY_PLATFORMS]
+    out = []
+    for p in want:
+        done = done_slots(rows, p + STORY)
+        latest = {}
+        for r in rows:
+            if r["platform"] == p and r["slot"] and not r["slot"].startswith("manual"):
+                latest[r["slot"]] = r
+        for slot, r in latest.items():
+            if (r["status"] in LIVE_DONE and slot not in done and r["post_when"]
+                    and r["post_when"] > now - timedelta(minutes=30)):
+                out.append(r)
+    return sorted(out, key=lambda r: r["post_when"])
+
+
+def post_story(gs, sheet, reel: dict, styles, work, now, rows) -> str:
+    """Posts a reel's video as a story at the reel's time. Uses the video this run just
+    made for the reel; for a reel booked earlier, makes it again from the Log."""
+    from . import uploadpost
+    platform = reel["platform"] + STORY
+    path = os.path.join(work, f"{reel['platform']}-{reel['slot'].replace('#', '-')}.mp4")
+    if not os.path.exists(path):
+        src = os.path.join(work, f"{reel['clip_id']}.src")
+        if not os.path.exists(src):
+            google_io.download(gs, reel["clip_id"], src)
+        try:
+            a, b = (float(x) for x in reel["cut"].split("-"))
+        except ValueError:
+            a, b = 0.0, render.duration(src)
+        style = next((st for st in styles if st.name == reel["style"]), styles[0])
+        p = render.Plan(a, b - a, style, None)
+        render.render(src, reel["hook"], path, p)
+        if render.check_output(path, p.total):
+            status = "skipped: story video failed its checks"
+            return _log_story(sheet, reel, platform, status, "", "", now)
+    when = max(now, reel["post_when"])
+    later = when > now + SCHEDULE_AFTER
+    tries = sum(1 for r in rows if r["platform"] == platform and r["slot"] == reel["slot"]
+                and r["status"].startswith("failed"))
+    key = hashlib.sha256(f"{reel['slot']}-{platform}-{tries}".encode()).hexdigest()[:32]
+    request_id = job_id = ""
+    try:
+        resp = uploadpost.post(path, platform, reel["caption"], "", [], key,
+                               scheduled_date=when if later else None,
+                               external_id=f"{platform}-{reel['slot']}")
+        request_id = str(resp.get("request_id") or "")
+        job_id = str(resp.get("job_id") or "")
+        status = "scheduled" if later else "sent"
+        if later and not job_id:
+            status = f"failed: no job_id in {str(resp)[:150]}"
+    except uploadpost.SetupError:
+        raise
+    except Exception as e:
+        status = f"failed: {str(e)[:200]}"
+    return _log_story(sheet, reel, platform, status, request_id, job_id, now, when)
+
+
+def _log_story(sheet, reel, platform, status, request_id, job_id, now, when=None) -> str:
+    when = when or reel["post_when"]
+    sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), platform, reel["clip_id"],
+                          reel["hook_id"], reel["song"], reel["hook"], reel["caption"], status,
+                          request_id, reel["slot"], reel["cut"], reel["style"], "", job_id,
+                          when.strftime("%Y-%m-%dT%H:%M:%S%z")]])
+    print(f"{platform} {reel['slot']}: story of the reel -> {status}")
+    return status
+
+
 def cancel_pending(sheet, rows: list[dict], now: datetime) -> None:
     """While paused, takes scheduled posts back out of Upload-Post's calendar."""
     if not os.environ.get("UPLOADPOST_API_KEY"):
@@ -355,8 +429,11 @@ def main(argv: list[str]) -> int:
     if check_only:
         clips, _ = load_clips(sheet)
         due = due_now(settings, rows, len(clips), now, force, dry)
+        stories = [] if dry else stories_due(settings, rows, now)
         print("Due:", ", ".join(f"{p} {s.slot_id}" for p, s in due) or "nothing")
-        write_output("due", "true" if due else "false")
+        if stories:
+            print("Stories due:", ", ".join(f"{r['platform']} {r['slot']}" for r in stories))
+        write_output("due", "true" if due or stories else "false")
         return 0
 
     sync_clips(gs, sheet, os.environ["CLIPS_FOLDER_ID"], now)
@@ -367,13 +444,13 @@ def main(argv: list[str]) -> int:
     font = render.find_font()
     clips, clip_notes = load_clips(sheet)
     due = due_now(settings, rows, len(clips), now, force, dry)
-    if not due:
+    if not due and (dry or not stories_due(settings, rows, now)):
         print("Nothing due.")
         return 0
 
     counted = DONE if dry else LIVE_DONE
     log = [picker.LogEntry(r["post_when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
-           for r in rows if r["status"] in counted]
+           for r in rows if r["status"] in counted and not r["platform"].endswith(STORY)]
     rng = random.Random()
     out_dir = os.environ.get("OUTPUT_DIR")
     failures = 0
@@ -402,6 +479,19 @@ def main(argv: list[str]) -> int:
                 failures += 1
                 continue
             failures += result.startswith("failed")
+        # Stories of the reels, read back from the Log so this run's reels are included.
+        if not dry and "clips" not in blocked:
+            rows = load_log_rows(sheet)
+            for reel in stories_due(settings, rows, now):
+                try:
+                    result = post_story(gs, sheet, reel, styles, work, now, rows)
+                except Exception as e:
+                    if type(e).__name__ != "SetupError":
+                        raise
+                    print(f"Stopped stories: Upload-Post refused the clips profile. {e}")
+                    failures += 1
+                    break
+                failures += result.startswith("failed")
     return 1 if failures else 0
 
 

@@ -18,9 +18,15 @@ SHARE_MODES = {
 }
 
 
+STORY = "_story"  # instagram_story / facebook_story: a reel also posted as a story
+
+
 def api_platform(platform: str) -> str:
-    """The platform name Upload-Post knows (trial reels are Instagram posts)."""
-    return "instagram" if platform == TRIAL else platform
+    """The platform name Upload-Post knows (trial reels and stories are Instagram or
+    Facebook posts)."""
+    if platform == TRIAL:
+        return "instagram"
+    return platform[:-len(STORY)] if platform.endswith(STORY) else platform
 
 
 class SetupError(RuntimeError):
@@ -38,6 +44,7 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
     """Posts now, or at scheduled_date (UTC) when given. A scheduled post answers with a job_id.
     Trial reels go to `user` (the main account's profile) with an Instagram share_mode."""
     trial = platform == TRIAL
+    story = platform.endswith(STORY)
     platform = api_platform(platform)
     data: list[tuple[str, str]] = [
         ("user", user or os.environ["UPLOADPOST_USER"]),
@@ -54,6 +61,8 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
         data.append(("external_id", external_id))
     if platform == "tiktok":
         data += [("title", caption), ("tiktok_title", caption), ("privacy_level", tiktok_privacy)]
+    elif platform == "instagram" and story:
+        data += [("title", caption), ("media_type", "STORIES")]
     elif platform == "instagram":
         data += [("title", caption), ("instagram_description", caption), ("media_type", "REELS"),
                  ("share_to_feed", "true")]
@@ -65,6 +74,8 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
     elif platform == "facebook":
         # A vertical video sent to a Page is published as a Reel.
         data += [("title", caption), ("facebook_title", caption)]
+        if story:
+            data.append(("facebook_media_type", "STORIES"))
         if os.environ.get("FACEBOOK_PAGE_ID"):
             data.append(("facebook_page_id", os.environ["FACEBOOK_PAGE_ID"]))
     else:

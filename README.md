@@ -70,6 +70,7 @@ clips and hooks; everything else runs on its own.
 | trial_reels_profile | (blank) | Upload-Post profile name holding the band's main Instagram; when set, trial reels post there (shows as `instagram_trial` in the Log) |
 | trial_reels_per_day | 3 | trial reels a day on the main Instagram |
 | trial_reels_share | if liked | `if liked` lets Instagram share a trial reel with followers when it does well; `never` keeps them off followers' feeds |
+| stories | (blank) | which clips accounts also post each reel as a story, at the same time: any of `instagram,facebook`; shows as `instagram_story` / `facebook_story` in the Log |
 
 ## One-time setup
 
