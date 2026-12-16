@@ -54,6 +54,7 @@ DEFAULTS = {
     "trial_reels_per_day": "3",
     "trial_reels_share": "if liked",
     "stories": "",
+    "youtube_max_seconds": "60",
 }
 STORY = "_story"
 STORY_PLATFORMS = ("instagram", "facebook")
@@ -507,6 +508,13 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     src = os.path.join(work, f"{clip.clip_id}.src")
     if not os.path.exists(src):
         google_io.download(gs, clip.clip_id, src)
+    # YouTube blocks Shorts over a minute that carry a music claim, so skip longer clips there.
+    cap_s = num(settings, "youtube_max_seconds") if platform == "youtube" else 0
+    if cap_s and render.duration(src) > cap_s + 0.5:
+        shorter = [c for c in clips if c.clip_id != clip.clip_id]
+        print(f"youtube: clip {clip.clip_id} is over {cap_s:g}s, picking another")
+        return post_one(gs, sheet, platform, slot, shorter, clip_notes, hooks, tags, log, rows,
+                        settings, rng, work, now, dry, out_dir, intros, styles)
     # This platform's last hook style, to steer away from.
     last_style = None
     for r in rows:
