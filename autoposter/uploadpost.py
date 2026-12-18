@@ -19,6 +19,7 @@ SHARE_MODES = {
 
 
 STORY = "_story"  # instagram_story / facebook_story: a reel also posted as a story
+MAIN = "_main"    # tiktok_main / youtube_main: the band's main accounts, on the main profile
 
 
 def api_platform(platform: str) -> str:
@@ -26,7 +27,10 @@ def api_platform(platform: str) -> str:
     Facebook posts)."""
     if platform == TRIAL:
         return "instagram"
-    return platform[:-len(STORY)] if platform.endswith(STORY) else platform
+    for suffix in (STORY, MAIN):
+        if platform.endswith(suffix):
+            return platform[:-len(suffix)]
+    return platform
 
 
 class SetupError(RuntimeError):
@@ -115,3 +119,21 @@ def history(job_id: str) -> list[dict]:
     r.raise_for_status()
     j = r.json()
     return j.get("history") or j.get("items") or j.get("data") or j.get("uploads") or []
+
+
+def accounts() -> dict[str, dict[str, str]]:
+    """Each Upload-Post profile's connected platforms: {profile: {platform: "ok" or a problem}}."""
+    r = requests.get(f"{BASE}/uploadposts/users", headers=_headers(), timeout=60)
+    r.raise_for_status()
+    out = {}
+    for p in r.json().get("profiles") or []:
+        conns = {}
+        for plat, acct in (p.get("social_accounts") or {}).items():
+            if not acct:
+                conns[plat] = "not fully connected"
+            elif isinstance(acct, dict) and acct.get("reauth_required"):
+                conns[plat] = "needs reconnecting"
+            else:
+                conns[plat] = "ok"
+        out[str(p.get("username"))] = conns
+    return out

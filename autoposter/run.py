@@ -32,7 +32,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
-from . import captions, google_io, picker, render, schedule, stats
+from . import captions, google_io, performance, picker, render, schedule, stats
 
 ALL_PLATFORMS = ("tiktok", "instagram", "youtube", "facebook")
 DEFAULTS = {
@@ -54,11 +54,36 @@ DEFAULTS = {
     "trial_reels_per_day": "3",
     "trial_reels_share": "if liked",
     "stories": "",
-    "youtube_max_seconds": "60",
+    "youtube_max_seconds": "0",
+    "main_profile": "",
+    "main_platforms": "",
+    "main_posts_per_day": "1",
+    "learn_from_results": "yes",
 }
 STORY = "_story"
 STORY_PLATFORMS = ("instagram", "facebook")
 TRIAL = "instagram_trial"  # trial reels on the main Instagram (see uploadpost.TRIAL)
+MAIN = "_main"             # tiktok_main / youtube_main: the band's main accounts
+MAIN_PLATFORMS = ("tiktok", "youtube", "instagram", "facebook")
+
+
+def main_profile(settings: dict) -> str:
+    """The Upload-Post profile holding the band's main accounts."""
+    return (settings.get("main_profile", "").strip()
+            or settings.get("trial_reels_profile", "").strip())
+
+
+def on_main(platform: str) -> bool:
+    return platform == TRIAL or platform.endswith(MAIN)
+
+
+def api_name(platform: str) -> str:
+    if platform == TRIAL:
+        return "instagram"
+    for suffix in (STORY, MAIN):
+        if platform.endswith(suffix):
+            return platform[:-len(suffix)]
+    return platform
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
             "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
@@ -294,12 +319,17 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
     platforms = [p.strip().lower() for p in settings["platforms"].split(",") if p.strip()]
     if settings.get("trial_reels_profile", "").strip():
         platforms.append(TRIAL)
+    if main_profile(settings):
+        platforms += [p.strip().lower() + MAIN for p in settings.get("main_platforms", "").split(",")
+                      if p.strip().lower() in MAIN_PLATFORMS]
     if force:
         return [(p, schedule.Slot(f"manual-{now:%Y%m%dT%H%M}", now)) for p in platforms]
     ahead = timedelta(hours=0 if dry else max(0.0, num(settings, "schedule_ahead_hours")))
     due = []
     for p in platforms:
-        n = per_day(settings, n_clips, "trial_reels_per_day" if p == TRIAL else "posts_per_day")
+        key = ("trial_reels_per_day" if p == TRIAL else
+               "main_posts_per_day" if p.endswith(MAIN) else "posts_per_day")
+        n = per_day(settings, n_clips, key)
         slots = schedule.upcoming(now, p, n, done_slots(rows, p, dry), settings["timezone"],
                                   settings["window_start"], settings["window_end"], ahead)
         due += [(p, s) for s in (slots[:1] if dry else slots)]
@@ -395,6 +425,31 @@ def cancel_pending(sheet, rows: list[dict], now: datetime) -> None:
         print(f"Cancelled {r['platform']} {r['slot']} (paused)")
 
 
+def print_accounts() -> None:
+    """Lists what each Upload-Post profile has connected, so a new account can be checked."""
+    if not os.environ.get("UPLOADPOST_API_KEY"):
+        return
+    try:
+        from . import uploadpost
+        for prof, conns in uploadpost.accounts().items():
+            print(f"Upload-Post profile {prof}: " +
+                  (", ".join(f"{k} ({v})" for k, v in sorted(conns.items())) or "nothing connected"))
+    except Exception as e:
+        print(f"Couldn't list Upload-Post accounts: {type(e).__name__}")
+
+
+def load_performance(sheet, rows: list[dict], now: datetime):
+    """What's working so far, from the Stats tab. None if it can't be read."""
+    try:
+        cols = stats.STATS_COLS
+        st = [dict(zip(cols, r + [""] * (len(cols) - len(r)))) for r in sheet.rows("Stats")]
+        cuts = {(r["platform"], r["slot"]): r["cut"] for r in rows if r["slot"]}
+        return performance.build(st, now, cuts)
+    except Exception as e:  # learning must never stop posting
+        print(f"Results not used this run: {type(e).__name__}: {e}")
+        return None
+
+
 def write_output(name: str, value: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
@@ -428,6 +483,7 @@ def main(argv: list[str]) -> int:
 
     rows = load_log_rows(sheet)
     if check_only:
+        print_accounts()
         clips, _ = load_clips(sheet)
         due = due_now(settings, rows, len(clips), now, force, dry)
         stories = [] if dry else stories_due(settings, rows, now)
@@ -449,6 +505,7 @@ def main(argv: list[str]) -> int:
         print("Nothing due.")
         return 0
 
+    perf = load_performance(sheet, rows, now) if yes(settings.get("learn_from_results", "yes")) else None
     counted = DONE if dry else LIVE_DONE
     log = [picker.LogEntry(r["post_when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
            for r in rows if r["status"] in counted and not r["platform"].endswith(STORY)]
@@ -465,16 +522,17 @@ def main(argv: list[str]) -> int:
         # so a setup problem on one doesn't stop the other.
         blocked = set()
         for platform, slot in due:
-            group = TRIAL if platform == TRIAL else "clips"
+            group = "main" if on_main(platform) else "clips"
             if group in blocked:
                 continue
             try:
                 result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log,
-                                  rows, settings, rng, work, now, dry, out_dir, intros, styles)
+                                  rows, settings, rng, work, now, dry, out_dir, intros, styles,
+                                  perf)
             except Exception as e:
                 if type(e).__name__ != "SetupError":
                     raise
-                who = "trial reels profile" if group == TRIAL else "clips profile"
+                who = "main accounts profile" if group == "main" else "clips profile"
                 print(f"Stopped posting to the {who}: Upload-Post refused its setup. {e}")
                 blocked.add(group)
                 failures += 1
@@ -497,10 +555,10 @@ def main(argv: list[str]) -> int:
 
 
 def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows, settings,
-             rng, work, now, dry, out_dir, intros=(), styles=None) -> str:
+             rng, work, now, dry, out_dir, intros=(), styles=None, perf=None) -> str:
     post_at = max(now, slot.when)
     choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
-                         mix=picker.parse_mix(settings.get("song_mix", "")) or None)
+                         mix=picker.parse_mix(settings.get("song_mix", "")) or None, perf=perf)
     if not choice:
         print(f"{platform}: no clip and hook pair available")
         return "skipped"
@@ -509,12 +567,12 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     if not os.path.exists(src):
         google_io.download(gs, clip.clip_id, src)
     # YouTube blocks Shorts over a minute that carry a music claim, so skip longer clips there.
-    cap_s = num(settings, "youtube_max_seconds") if platform == "youtube" else 0
+    cap_s = num(settings, "youtube_max_seconds") if api_name(platform) == "youtube" else 0
     if cap_s and render.duration(src) > cap_s + 0.5:
         shorter = [c for c in clips if c.clip_id != clip.clip_id]
         print(f"youtube: clip {clip.clip_id} is over {cap_s:g}s, picking another")
         return post_one(gs, sheet, platform, slot, shorter, clip_notes, hooks, tags, log, rows,
-                        settings, rng, work, now, dry, out_dir, intros, styles)
+                        settings, rng, work, now, dry, out_dir, intros, styles, perf)
     # This platform's last hook style, to steer away from.
     last_style = None
     for r in rows:
@@ -540,9 +598,9 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         if not problems:
             break
     song_tags = tags.get(clip.song.lower(), []) + tags.get("both", [])
-    cap = captions.build(clip.song, hook.text, "instagram" if platform == TRIAL else platform,
-                         song_tags,
-                         clip_notes.get(clip.clip_id, ""), rng, int(num(settings, "max_tags")))
+    cap = captions.build(clip.song, hook.text, api_name(platform), song_tags,
+                         clip_notes.get(clip.clip_id, ""), rng, int(num(settings, "max_tags")),
+                         tag_weight=perf.tag if perf is not None else None)
     status, request_id, job_id = "dry run", "", ""
     if problems:
         status = "skipped: " + "; ".join(problems)
@@ -560,7 +618,9 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
                                    external_id=f"{platform}-{slot.slot_id}",
                                    **({"user": settings["trial_reels_profile"].strip(),
                                        "share_mode": settings.get("trial_reels_share", "")}
-                                      if platform == TRIAL else {}))
+                                      if platform == TRIAL else
+                                      {"user": main_profile(settings)} if platform.endswith(MAIN)
+                                      else {}))
             request_id = str(resp.get("request_id") or "")
             job_id = str(resp.get("job_id") or "")
             status = "scheduled" if later else "sent"

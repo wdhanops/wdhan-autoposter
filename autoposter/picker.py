@@ -12,6 +12,10 @@ Rules:
 - With a song mix (e.g. Lift Off 75, Wild Things 25), each platform's recent posts
   are kept close to those shares. Songs left out of the mix aren't posted, and a song
   with no usable clips hands its turn to the others.
+- With a performance model (see performance.py), each pair's chance is scaled by how
+  its hook, clip and pairing have done. A pair that works may then run again on the
+  same platform once PAIR_REPEAT_DAYS have passed, instead of waiting for every
+  untried pair to be used first; untried pairs still get a small edge.
 """
 from __future__ import annotations
 
@@ -22,6 +26,8 @@ from datetime import datetime, timedelta, timezone
 HOOK_REST_DAYS = 7
 CLIP_REST_DAYS = 2
 NEW_BOOST_DAYS = 7
+PAIR_REPEAT_DAYS = 14
+FRESH_EDGE = 1.3
 BOTH = "both"
 
 
@@ -90,13 +96,13 @@ def next_song(platform: str, mix: dict[str, float], log: list[LogEntry],
 
 def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry],
          now: datetime | None = None, rng: random.Random | None = None,
-         mix: dict[str, float] | None = None) -> tuple[Clip, Hook] | None:
+         mix: dict[str, float] | None = None, perf=None) -> tuple[Clip, Hook] | None:
     now = now or datetime.now(timezone.utc)
     rng = rng or random.Random()
     if mix:
         for song in next_song(platform, mix, log, rng):
             mine = [c for c in clips if _norm(c.song) == song]
-            got = pick(platform, mine, hooks, log, now, rng) if mine else None
+            got = pick(platform, mine, hooks, log, now, rng, perf=perf) if mine else None
             if got:
                 return got
         return None
@@ -113,10 +119,15 @@ def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry
         times = [e.when for e in mine if key_fn(e) == key]
         return max(times) if times else None
 
-    def score(pair, rest_hook: int, rest_clip: int, cross: bool) -> float | None:
+    def score(pair, rest_hook: int, rest_clip: int, cross: bool,
+              repeat_days: int = 0) -> float | None:
         c, h = pair
         if cross and (c.clip_id, h.hook_id) in used_anywhere_24h:
             return None
+        if repeat_days:
+            lp = last_use(lambda e: (e.clip_id, e.hook_id), (c.clip_id, h.hook_id))
+            if lp and now - lp < timedelta(days=repeat_days):
+                return None
         lh = last_use(lambda e: e.hook_id, h.hook_id)
         if lh and now - lh < timedelta(days=rest_hook):
             return None
@@ -129,7 +140,28 @@ def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry
         for added in (c.added, h.added):
             if added and now - added < timedelta(days=NEW_BOOST_DAYS):
                 w *= 2.0
+        if perf is not None:
+            w *= perf.weight(c.clip_id, h.hook_id)
+            if (c.clip_id, h.hook_id) not in used_here:
+                w *= FRESH_EDGE
         return w
+
+    if perf is not None:
+        # Learned mode: one pool, weighted by results; relax rests step by step.
+        for rest_hook, rest_clip, cross, repeat in (
+                (HOOK_REST_DAYS, CLIP_REST_DAYS, True, PAIR_REPEAT_DAYS), (3, 1, True, 7),
+                (1, 0, True, 3), (0, 0, True, 0), (0, 0, False, 0)):
+            scored = [(p, score(p, rest_hook, rest_clip, cross, repeat)) for p in pairs]
+            scored = [(p, s) for p, s in scored if s]
+            if scored:
+                total = sum(s for _, s in scored)
+                r = rng.uniform(0, total)
+                for p, s in scored:
+                    r -= s
+                    if r <= 0:
+                        return p
+                return scored[-1][0]
+        return None
 
     fresh = [p for p in pairs if (p[0].clip_id, p[1].hook_id) not in used_here]
     pools = [fresh, pairs] if fresh else [pairs]

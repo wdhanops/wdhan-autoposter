@@ -155,8 +155,10 @@ def _parse(v: str) -> datetime | None:
         return None
 
 
-def scoreboard(stats: list[dict], now: datetime) -> list[list]:
-    """Rows for the Scoreboard tab: clips, then hooks, then hashtags, best first."""
+def scoreboard(stats: list[dict], now: datetime, model=None) -> list[list]:
+    """Rows for the Scoreboard tab: clips, then hooks, then hashtags, best first.
+    With a performance model, each row also shows its last-7-days score and the
+    poster's plan for it, and pairs the poster now avoids are listed at the end."""
     scored = []
     for s in stats:
         views, posted = _int(s.get("views")), _parse(s.get("posted", ""))
@@ -184,9 +186,16 @@ def scoreboard(stats: list[dict], now: datetime) -> list[list]:
         def per_k(*fields):
             total = sum(_int(s.get(f)) or 0 for s, _ in items for f in fields)
             return round(1000 * total / views, 1) if views else ""
-        rows.append([kind, name, song, n, round(views / n), score, per_k("likes"),
-                     per_k("comments"), per_k("shares", "saves"),
-                     "early" if n < FIRM_POSTS else "firm"])
+        row = [kind, name, song, n, round(views / n), score, per_k("likes"),
+               per_k("comments"), per_k("shares", "saves"),
+               "early" if n < FIRM_POSTS else "firm"]
+        if model is not None:
+            mk, key = {"Clip": ("clip", items[0][0].get("clip_id", "")),
+                       "Hook": ("hook", items[0][0].get("hook_id", "")),
+                       "Hashtag": ("tag", name)}[kind]
+            week = model.recent_score(mk, key)
+            row += ["" if week is None else week, model.call(mk, key)]
+        rows.append(row)
     order = {"Clip": 0, "Hook": 1, "Hashtag": 2}
     rows.sort(key=lambda r: (order[r[0]], -r[5], -r[3]))
     head = [f"Updated {now:%Y-%m-%d %H:%M} UTC from {len(scored)} posts at least a day old. "
@@ -194,7 +203,17 @@ def scoreboard(stats: list[dict], now: datetime) -> list[list]:
             f"Scores marked early rest on fewer than {FIRM_POSTS} posts."]
     cols = ["Type", "Name", "Song", "Posts", "Avg views", "Score", "Likes per 1k views",
             "Comments per 1k views", "Shares + saves per 1k views", "Confidence"]
-    return [head, [], cols] + rows
+    if model is None:
+        return [head, [], cols] + rows
+    head[0] += (" Last 7 days = the same score from posts judged this past week. "
+                "Poster's plan = how often it will use this from now on; it learns again "
+                "every run, recent weeks count most, and nothing is dropped for good.")
+    cols += ["Last 7 days", "Poster's plan"]
+    names = {s.get("clip_id"): s.get("clip") for s in stats}
+    hooks = {s.get("hook_id"): s.get("hook") for s in stats}
+    avoid = [["Pair to avoid", f"{names.get(c, c)} + {hooks.get(h, h)}", "", "", "", "", "",
+              "", "", "", "", "Avoided: flopped together"] for c, h in model.avoided_pairs()]
+    return [head, [], cols] + rows + avoid
 
 
 def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
@@ -243,5 +262,7 @@ def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
         return
     stats.sort(key=lambda d: d["posted"], reverse=True)
     sheet.write_table("Stats", [STATS_COLS] + [[d.get(c, "") for c in STATS_COLS] for d in stats])
-    sheet.write_table("Scoreboard", scoreboard(stats, now))
+    from . import performance
+    cuts = {(r.get("platform"), r.get("slot")): r.get("cut", "") for r in log_rows if r.get("slot")}
+    sheet.write_table("Scoreboard", scoreboard(stats, now, performance.build(stats, now, cuts)))
     print(f"Stats: read {calls} posts, {len(stats)} on the Stats tab.")
