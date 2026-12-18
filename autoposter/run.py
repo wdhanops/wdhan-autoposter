@@ -313,7 +313,7 @@ def per_day(settings: dict, n_clips: int, key: str = "posts_per_day") -> int:
 
 
 def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
-            force: bool, dry: bool = False) -> list[tuple[str, schedule.Slot]]:
+            force: bool, dry: bool = False, perf=None) -> list[tuple[str, schedule.Slot]]:
     """(platform, slot) pairs to make now, earliest first. Live, that's every open slot
     in the next schedule_ahead_hours; in a test, only slots due now (one per platform)."""
     platforms = [p.strip().lower() for p in settings["platforms"].split(",") if p.strip()]
@@ -330,8 +330,16 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
         key = ("trial_reels_per_day" if p == TRIAL else
                "main_posts_per_day" if p.endswith(MAIN) else "posts_per_day")
         n = per_day(settings, n_clips, key)
-        slots = schedule.upcoming(now, p, n, done_slots(rows, p, dry), settings["timezone"],
-                                  settings["window_start"], settings["window_end"], ahead)
+        done = done_slots(rows, p, dry)
+        weight, fixed = None, None
+        if perf is not None:
+            # Times lean toward this account's best hours; booked slots keep their times.
+            weight = perf.time_weight(p)
+            fixed = {r["slot"]: r["post_when"] for r in rows
+                     if r["platform"] == p and r["slot"] in done and r.get("post_when")}
+        slots = schedule.upcoming(now, p, n, done, settings["timezone"],
+                                  settings["window_start"], settings["window_end"], ahead,
+                                  weight=weight, fixed=fixed)
         due += [(p, s) for s in (slots[:1] if dry else slots)]
     return sorted(due, key=lambda ps: ps[1].when)
 
@@ -438,13 +446,13 @@ def print_accounts() -> None:
         print(f"Couldn't list Upload-Post accounts: {type(e).__name__}")
 
 
-def load_performance(sheet, rows: list[dict], now: datetime):
+def load_performance(sheet, rows: list[dict], now: datetime, tz: str = "America/New_York"):
     """What's working so far, from the Stats tab. None if it can't be read."""
     try:
         cols = stats.STATS_COLS
         st = [dict(zip(cols, r + [""] * (len(cols) - len(r)))) for r in sheet.rows("Stats")]
         cuts = {(r["platform"], r["slot"]): r["cut"] for r in rows if r["slot"]}
-        return performance.build(st, now, cuts)
+        return performance.build(st, now, cuts, tz)
     except Exception as e:  # learning must never stop posting
         print(f"Results not used this run: {type(e).__name__}: {e}")
         return None
@@ -468,7 +476,7 @@ def main(argv: list[str]) -> int:
     if check_only:
         # Post numbers keep updating even while posting is paused.
         try:
-            stats.refresh(sheet, load_log_rows(sheet), now)
+            stats.refresh(sheet, load_log_rows(sheet), now, settings["timezone"])
         except Exception as e:  # stats must never stop posting
             print(f"Stats skipped: {type(e).__name__}: {e}")
     if yes(settings["paused"]):
@@ -482,10 +490,12 @@ def main(argv: list[str]) -> int:
         return 0
 
     rows = load_log_rows(sheet)
+    learn = yes(settings.get("learn_from_results", "yes"))
+    perf = load_performance(sheet, rows, now, settings["timezone"]) if learn else None
     if check_only:
         print_accounts()
         clips, _ = load_clips(sheet)
-        due = due_now(settings, rows, len(clips), now, force, dry)
+        due = due_now(settings, rows, len(clips), now, force, dry, perf)
         stories = [] if dry else stories_due(settings, rows, now)
         print("Due:", ", ".join(f"{p} {s.slot_id}" for p, s in due) or "nothing")
         if stories:
@@ -500,12 +510,11 @@ def main(argv: list[str]) -> int:
         intros = load_intros(sheet)
     font = render.find_font()
     clips, clip_notes = load_clips(sheet)
-    due = due_now(settings, rows, len(clips), now, force, dry)
+    due = due_now(settings, rows, len(clips), now, force, dry, perf)
     if not due and (dry or not stories_due(settings, rows, now)):
         print("Nothing due.")
         return 0
 
-    perf = load_performance(sheet, rows, now) if yes(settings.get("learn_from_results", "yes")) else None
     counted = DONE if dry else LIVE_DONE
     log = [picker.LogEntry(r["post_when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
            for r in rows if r["status"] in counted and not r["platform"].endswith(STORY)]

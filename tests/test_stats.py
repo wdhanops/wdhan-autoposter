@@ -86,7 +86,9 @@ def test_refresh_writes_both_tabs(monkeypatch):
     stats.refresh(sheet, [log_row(30, "instagram", "r1"), log_row(30, "facebook", "r2")], NOW)
     assert len(sheet.tabs["Stats"]) == 3 and sheet.tabs["Stats"][0] == stats.STATS_COLS
     board = sheet.tabs["Scoreboard"]
-    assert board[2][0] == "Type" and {r[0] for r in board[3:]} == {"Clip", "Hook", "Hashtag"}
+    assert board[2][0] == "Type"
+    kinds = {r[0] for r in board[3:] if r}
+    assert {"Clip", "Hook", "Hashtag"} <= kinds and "Time" in kinds  # best posting times below
     # A second run straight after has nothing due and writes nothing new.
     sheet.tabs["Scoreboard"] = "untouched"
     stats.refresh(sheet, [log_row(30, "instagram", "r1"), log_row(30, "facebook", "r2")], NOW)

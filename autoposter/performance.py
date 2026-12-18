@@ -15,6 +15,8 @@ How it learns, like a social media manager would:
   fine with other partners.
 - Nothing is dropped for good. Weak hooks and clips keep a small chance, and as their
   old results fade they drift back toward typical and get another go a few weeks on.
+- Posting times are judged the same way, per account, in two-hour blocks of the
+  local day, with a slower three-week fade since each block gets fewer posts.
 - Posts that a platform blocked (a YouTube Short over a minute with a music claim)
   say nothing about the hook or clip, so they're left out.
 """
@@ -24,15 +26,18 @@ import math
 import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 SCORE_AFTER = timedelta(hours=24)
 HALF_LIFE_DAYS = 14
 PRIOR_POSTS = 3.0      # results lean toward typical until about this many posts' worth
 SMOOTH = 10            # views added to both sides so 0 vs 3 views isn't a huge swing
 CLAMP = 2.0            # one post counts as at most ~7x better or worse than typical
-POWER = {"hook": 1.6, "clip": 0.7, "tag": 0.8}
-FLOOR = {"hook": 0.08, "clip": 0.35, "tag": 0.25}
-CEILING = {"hook": 4.0, "clip": 2.5, "tag": 2.5}
+POWER = {"hook": 1.6, "clip": 0.7, "tag": 0.8, "time": 1.2}
+FLOOR = {"hook": 0.08, "clip": 0.35, "tag": 0.25, "time": 0.25}
+CEILING = {"hook": 4.0, "clip": 2.5, "tag": 2.5, "time": 3.0}
+TIME_HALF_LIFE_DAYS = 21
+TIME_BLOCK_HOURS = 2
 PAIR_PRIOR = 1.0
 PAIR_BAD = math.log(0.5)   # a pair at under half of typical views
 PAIR_MIN = 1.5             # ...over about two posts' worth of evidence
@@ -77,9 +82,33 @@ class _Tally:
         return self.total / (self.w + prior)
 
 
+def time_block(local: datetime) -> int:
+    """Start hour of the two-hour block a local time falls in."""
+    return local.hour // TIME_BLOCK_HOURS * TIME_BLOCK_HOURS
+
+
+def block_label(start: int) -> str:
+    def h(x):
+        x %= 24
+        return f"{12 if x % 12 == 0 else x % 12} {'AM' if x < 12 else 'PM'}"
+    return f"{h(start)} to {h(start + TIME_BLOCK_HOURS)}"
+
+
 @dataclass
 class Model:
     tallies: dict = field(default_factory=dict)   # (kind, key) -> _Tally
+    tz: str = "America/New_York"
+
+    def time(self, platform: str, when: datetime) -> float:
+        """How well this account has done at this time of day (1 = typical)."""
+        local = when.astimezone(ZoneInfo(self.tz)) if when.tzinfo else when
+        return self._mult("time", (platform, time_block(local)))
+
+    def time_weight(self, platform: str):
+        return lambda when: self.time(platform, when)
+
+    def times(self) -> list[tuple[str, int]]:
+        return sorted(k for (kind, k) in self.tallies if kind == "time")
 
     def _mult(self, kind: str, key) -> float:
         t = self.tallies.get((kind, key))
@@ -111,6 +140,9 @@ class Model:
         k = key.lower() if kind == "tag" else key
         if (kind, k) not in self.tallies:
             return "New: getting a fair try"
+        if kind == "time":
+            m = self._mult(kind, k)
+            return ("Favored" if m >= 1.35 else "Used less" if m < 0.65 else "Normal")
         m = self._mult(kind, k)
         if m <= FLOOR[kind] * 1.05:
             return "Resting: rarely used, gets another go in a few weeks"
@@ -142,7 +174,8 @@ def blocked(row: dict, cuts: dict) -> bool:
     return b - a > YOUTUBE_BLOCK_SECONDS + 0.5
 
 
-def build(stats: list[dict], now: datetime, cuts: dict | None = None) -> Model:
+def build(stats: list[dict], now: datetime, cuts: dict | None = None,
+          tz: str = "America/New_York") -> Model:
     """stats: Stats tab rows as dicts. cuts: (platform, slot) -> "start-end" from the Log."""
     cuts = cuts or {}
     scored = []
@@ -158,7 +191,8 @@ def build(stats: list[dict], now: datetime, cuts: dict | None = None) -> Model:
     for p in {s["platform"] for s, _, _ in scored}:
         typical[p] = statistics.median(v for s, v, _ in scored if s["platform"] == p)
 
-    model = Model()
+    model = Model(tz=tz)
+    zone = ZoneInfo(tz)
     for s, views, posted in scored:
         score = math.log((views + SMOOTH) / (typical[s["platform"]] + SMOOTH))
         score = max(-CLAMP, min(CLAMP, score))
@@ -171,4 +205,7 @@ def build(stats: list[dict], now: datetime, cuts: dict | None = None) -> Model:
         for k in keys:
             if k[1] and k[1] != ("", ""):
                 model.tallies.setdefault(k, _Tally()).add(score, fade, fresh)
+        tk = ("time", (s["platform"], time_block(posted.astimezone(zone))))
+        model.tallies.setdefault(tk, _Tally()).add(
+            score, 0.5 ** (age / TIME_HALF_LIFE_DAYS), fresh)
     return model

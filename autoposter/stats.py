@@ -213,10 +213,47 @@ def scoreboard(stats: list[dict], now: datetime, model=None) -> list[list]:
     hooks = {s.get("hook_id"): s.get("hook") for s in stats}
     avoid = [["Pair to avoid", f"{names.get(c, c)} + {hooks.get(h, h)}", "", "", "", "", "",
               "", "", "", "", "Avoided: flopped together"] for c, h in model.avoided_pairs()]
-    return [head, [], cols] + rows + avoid
+    return [head, [], cols] + rows + avoid + time_rows(scored, typical, model)
 
 
-def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
+ACCOUNT_NAMES = {"instagram": "Clips Instagram", "youtube": "Clips YouTube",
+                 "facebook": "Clips Facebook", "tiktok": "Clips TikTok",
+                 "instagram_trial": "Main Instagram trial reels", "tiktok_main": "Main TikTok",
+                 "youtube_main": "Main YouTube", "facebook_main": "Main Facebook",
+                 "instagram_main": "Main Instagram"}
+
+
+def time_rows(scored: list, typical: dict, model) -> list[list]:
+    """Best posting times: each account's two-hour blocks, best first."""
+    from . import performance
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(model.tz)
+    groups: dict = {}
+    for s, views in scored:
+        p = s["platform"]
+        posted = _parse(s.get("posted", ""))
+        if p.endswith("_story") or not posted:
+            continue
+        groups.setdefault((p, performance.time_block(posted.astimezone(zone))), []).append(views)
+    if not groups:
+        return []
+    out = [[], [f"Best posting times ({model.tz}). Each account is judged on its own, in "
+                "two-hour blocks. About a third of posts still go to random times to keep "
+                "testing; the rest lean toward the blocks marked Favored."],
+           ["Type", "Account and time", "", "Posts", "Avg views", "Score", "", "", "", "",
+            "Last 7 days", "Poster's plan"]]
+    rows = []
+    for (p, block), views in groups.items():
+        score = round(100 * statistics.mean(v / typical[p] for v in views))
+        week = model.recent_score("time", (p, block))
+        rows.append(["Time", f"{ACCOUNT_NAMES.get(p, p)}, {performance.block_label(block)}",
+                     "", len(views), round(sum(views) / len(views)), score, "", "", "", "",
+                     "" if week is None else week, model.call("time", (p, block))])
+    rows.sort(key=lambda r: (r[1].split(",")[0], -r[5]))
+    return out + rows
+
+
+def refresh(sheet, log_rows: list[dict], now: datetime, tz: str = "America/New_York") -> None:
     """Updates the Stats and Scoreboard tabs. Never stops a posting run."""
     key = os.environ.get("UPLOADPOST_API_KEY", "")
     if not key or not live_posts(log_rows):
@@ -264,5 +301,5 @@ def refresh(sheet, log_rows: list[dict], now: datetime) -> None:
     sheet.write_table("Stats", [STATS_COLS] + [[d.get(c, "") for c in STATS_COLS] for d in stats])
     from . import performance
     cuts = {(r.get("platform"), r.get("slot")): r.get("cut", "") for r in log_rows if r.get("slot")}
-    sheet.write_table("Scoreboard", scoreboard(stats, now, performance.build(stats, now, cuts)))
+    sheet.write_table("Scoreboard", scoreboard(stats, now, performance.build(stats, now, cuts, tz)))
     print(f"Stats: read {calls} posts, {len(stats)} on the Stats tab.")
