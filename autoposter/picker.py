@@ -28,6 +28,10 @@ CLIP_REST_DAYS = 2
 NEW_BOOST_DAYS = 7
 PAIR_REPEAT_DAYS = 14
 FRESH_EDGE = 1.3
+# Near-copy guard: hard minimums on one account that the relaxing steps never go below.
+PAIR_MIN_DAYS = 14
+CLIP_MIN_HOURS = 44
+HOOK_MIN_HOURS = 20
 BOTH = "both"
 
 
@@ -36,6 +40,7 @@ class Clip:
     clip_id: str
     song: str
     added: datetime | None = None
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,41 @@ def _norm(s: str) -> str:
 
 def _fits(clip: Clip, hook: Hook) -> bool:
     return _norm(hook.song) in (BOTH, _norm(clip.song))
+
+
+def too_close(platform: str, clip_id: str, hook_id: str, log: list[LogEntry],
+              now: datetime) -> bool:
+    """True if posting this pair on this account now would be a near-copy of a recent post."""
+    for e in log:
+        if e.platform != platform:
+            continue
+        gap = abs(now - e.when)
+        if e.clip_id == clip_id and e.hook_id == hook_id and gap < timedelta(days=PAIR_MIN_DAYS):
+            return True
+        if e.clip_id == clip_id and gap < timedelta(hours=CLIP_MIN_HOURS):
+            return True
+        if e.hook_id == hook_id and gap < timedelta(hours=HOOK_MIN_HOURS):
+            return True
+    return False
+
+
+def parse_favor(text: str) -> list[tuple[str, float]]:
+    """'handheld jail x3, yellow room x1.5' -> [('handheld jail', 3.0), ('yellow room', 1.5)]."""
+    out = []
+    for part in (text or "").split(","):
+        bits = part.strip().rsplit(" ", 1)
+        if len(bits) == 2 and bits[1].lower().lstrip("x").replace(".", "", 1).isdigit():
+            out.append((_norm(bits[0]), float(bits[1].lower().lstrip("x"))))
+    return [(t, w) for t, w in out if t and w > 0]
+
+
+def favor_weights(clips: list[Clip], favor: list[tuple[str, float]]) -> dict[str, float]:
+    w = {}
+    for c in clips:
+        for text, mult in favor:
+            if text in _norm(c.name):
+                w[c.clip_id] = w.get(c.clip_id, 1.0) * mult
+    return w
 
 
 MIX_WINDOW = 20  # recent posts per platform used to keep the song mix on target
@@ -96,13 +136,14 @@ def next_song(platform: str, mix: dict[str, float], log: list[LogEntry],
 
 def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry],
          now: datetime | None = None, rng: random.Random | None = None,
-         mix: dict[str, float] | None = None, perf=None) -> tuple[Clip, Hook] | None:
+         mix: dict[str, float] | None = None, perf=None,
+         favor: dict[str, float] | None = None) -> tuple[Clip, Hook] | None:
     now = now or datetime.now(timezone.utc)
     rng = rng or random.Random()
     if mix:
         for song in next_song(platform, mix, log, rng):
             mine = [c for c in clips if _norm(c.song) == song]
-            got = pick(platform, mine, hooks, log, now, rng, perf=perf) if mine else None
+            got = pick(platform, mine, hooks, log, now, rng, perf=perf, favor=favor) if mine else None
             if got:
                 return got
         return None
@@ -122,6 +163,8 @@ def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry
     def score(pair, rest_hook: int, rest_clip: int, cross: bool,
               repeat_days: int = 0) -> float | None:
         c, h = pair
+        if too_close(platform, c.clip_id, h.hook_id, log, now):
+            return None
         if cross and (c.clip_id, h.hook_id) in used_anywhere_24h:
             return None
         if repeat_days:
@@ -134,7 +177,7 @@ def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry
         lc = last_use(lambda e: e.clip_id, c.clip_id)
         if lc and now - lc < timedelta(days=rest_clip):
             return None
-        w = 1.0
+        w = (favor or {}).get(c.clip_id, 1.0)
         if last_song and _norm(c.song) != _norm(last_song):
             w *= 3.0
         for added in (c.added, h.added):

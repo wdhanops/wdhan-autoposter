@@ -20,8 +20,8 @@ def test_no_repeat_and_rest():
     rng = random.Random(2)
     log = []
     seen = set()
-    for day in range(6):
-        for slot in range(3):
+    for day in range(8):  # 8 pairs, each waits 14 days once used
+        for slot in range(1):  # the near-copy guard spaces a clip ~2 days on one account
             t = NOW + timedelta(days=day, hours=slot * 5)
             c, h = pick("tiktok", clips, hooks, log, now=t, rng=rng)
             if len(seen) < 8:  # 8 valid pairs exist

@@ -28,6 +28,7 @@ import hashlib
 import os
 import random
 import shutil
+import statistics
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -239,7 +240,7 @@ def load_clips(sheet) -> tuple[list[picker.Clip], dict[str, str]]:
         r = r + [""] * (6 - len(r))
         if not r[0] or (r[3].strip() and not yes(r[3])):
             continue
-        clips.append(picker.Clip(r[0], r[2], google_io.parse_time(r[4])))
+        clips.append(picker.Clip(r[0], r[2], google_io.parse_time(r[4]), r[1]))
         notes[r[0]] = r[5]
     return clips, notes
 
@@ -331,6 +332,10 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
                "main_posts_per_day" if p.endswith(MAIN) else "posts_per_day")
         n = per_day(settings, n_clips, key)
         done = done_slots(rows, p, dry)
+        p_ahead = ahead
+        if p.endswith(MAIN) and not dry and settings.get("main_schedule_ahead_hours", "").strip():
+            # Booked less far ahead, so a main Instagram winner reaches these accounts sooner.
+            p_ahead = min(ahead, timedelta(hours=max(1.0, num(settings, "main_schedule_ahead_hours"))))
         weight, fixed = None, None
         if perf is not None:
             # Times lean toward this account's best hours; booked slots keep their times.
@@ -338,7 +343,7 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
             fixed = {r["slot"]: r["post_when"] for r in rows
                      if r["platform"] == p and r["slot"] in done and r.get("post_when")}
         slots = schedule.upcoming(now, p, n, done, settings["timezone"],
-                                  settings["window_start"], settings["window_end"], ahead,
+                                  settings["window_start"], settings["window_end"], p_ahead,
                                   weight=weight, fixed=fixed)
         due += [(p, s) for s in (slots[:1] if dry else slots)]
     return sorted(due, key=lambda ps: ps[1].when)
@@ -458,6 +463,55 @@ def load_performance(sheet, rows: list[dict], now: datetime, tz: str = "America/
         return None
 
 
+WINNER_WINDOW = timedelta(hours=72)   # a main Instagram trial reel this recent can be sent on
+WINNER_TIMES = 3.0                    # ...if it has this many times the account's usual views
+WINNER_MIN_VIEWS = 200
+WINNER_MEDIAN_DAYS = 14
+
+
+def trial_winners(sheet, now: datetime) -> list[tuple[str, str, int]]:
+    """Main Instagram trial reels that took off: (clip_id, hook_id, views), most views first.
+    Same bar as the take-off alert: 3x the account's median views over the last 14 days
+    and at least 200 views, posted in the last 72 hours."""
+    try:
+        cols = stats.STATS_COLS
+        st = [dict(zip(cols, r + [""] * (len(cols) - len(r)))) for r in sheet.rows("Stats")]
+    except Exception as e:  # never stop posting over this
+        print(f"Winners not checked this run: {type(e).__name__}")
+        return []
+    trial = []
+    for s in st:
+        if s["platform"] != TRIAL:
+            continue
+        views, posted = performance._int(s["views"]), performance._parse(s["posted"])
+        if views is not None and posted:
+            trial.append((s, views, posted))
+    recent = [v for _, v, t in trial if now - t <= timedelta(days=WINNER_MEDIAN_DAYS)]
+    if not recent:
+        return []
+    bar = max(WINNER_MIN_VIEWS, WINNER_TIMES * statistics.median(recent))
+    out = [(s["clip_id"], s["hook_id"], v) for s, v, t in trial
+           if v >= bar and now - t <= WINNER_WINDOW and s["clip_id"] and s["hook_id"]]
+    return sorted(out, key=lambda x: -x[2])
+
+
+def winner_for(platform: str, winners, clips, hooks, log, when: datetime):
+    """The best recent trial winner this main account hasn't posted yet, if it's allowed."""
+    by_clip = {c.clip_id: c for c in clips}
+    by_hook = {h.hook_id: h for h in hooks}
+    for clip_id, hook_id, _ in winners:
+        c, h = by_clip.get(clip_id), by_hook.get(hook_id)
+        if not c or not h:
+            continue
+        if any(e.platform == platform and (e.clip_id, e.hook_id) == (clip_id, hook_id)
+               for e in log):
+            continue  # already sent here
+        if picker.too_close(platform, clip_id, hook_id, log, when):
+            continue
+        return c, h
+    return None
+
+
 def write_output(name: str, value: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
@@ -527,6 +581,10 @@ def main(argv: list[str]) -> int:
         styles = load_styles(sheet, fonts) or list(render.STYLES)
         hooks = load_hooks(sheet, font, styles)
         tags = load_tags(sheet)
+        winners = trial_winners(sheet, now) if any(p.endswith(MAIN) for p, _ in due) else []
+        if winners:
+            print(f"Main Instagram winners to send on: {len(winners)}")
+        favor = picker.favor_weights(clips, picker.parse_favor(settings.get("trial_favor", "")))
         # The clips accounts share one Upload-Post profile and trial reels use another,
         # so a setup problem on one doesn't stop the other.
         blocked = set()
@@ -537,7 +595,7 @@ def main(argv: list[str]) -> int:
             try:
                 result = post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log,
                                   rows, settings, rng, work, now, dry, out_dir, intros, styles,
-                                  perf)
+                                  perf, winners, favor)
             except Exception as e:
                 if type(e).__name__ != "SetupError":
                     raise
@@ -564,10 +622,18 @@ def main(argv: list[str]) -> int:
 
 
 def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, rows, settings,
-             rng, work, now, dry, out_dir, intros=(), styles=None, perf=None) -> str:
+             rng, work, now, dry, out_dir, intros=(), styles=None, perf=None,
+             winners=(), favor=None) -> str:
     post_at = max(now, slot.when)
-    choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
-                         mix=picker.parse_mix(settings.get("song_mix", "")) or None, perf=perf)
+    choice = None
+    if platform.endswith(MAIN) and winners:
+        choice = winner_for(platform, winners, clips, hooks, log, post_at)
+        if choice:
+            print(f"{platform}: sending on a main Instagram winner")
+    if not choice:
+        choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
+                             mix=picker.parse_mix(settings.get("song_mix", "")) or None, perf=perf,
+                             favor=favor if platform == TRIAL else None)
     if not choice:
         print(f"{platform}: no clip and hook pair available")
         return "skipped"
@@ -581,7 +647,7 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         shorter = [c for c in clips if c.clip_id != clip.clip_id]
         print(f"youtube: clip {clip.clip_id} is over {cap_s:g}s, picking another")
         return post_one(gs, sheet, platform, slot, shorter, clip_notes, hooks, tags, log, rows,
-                        settings, rng, work, now, dry, out_dir, intros, styles, perf)
+                        settings, rng, work, now, dry, out_dir, intros, styles, perf, winners, favor)
     # This platform's last hook style, to steer away from.
     last_style = None
     for r in rows:

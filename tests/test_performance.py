@@ -87,9 +87,9 @@ def test_picker_rests_and_allows_winning_repeats_later():
     clips = [Clip("c1", "Lift Off")]
     hooks = [Hook("good", "g", "Both"), Hook("mid", "m", "Both")]
     log = [LogEntry(NOW - timedelta(days=20), "youtube", "c1", "good", "Lift Off"),
-           LogEntry(NOW - timedelta(days=1), "youtube", "c1", "mid", "Lift Off")]
+           LogEntry(NOW - timedelta(days=2), "youtube", "c1", "mid", "Lift Off")]
     c, h = pick("youtube", clips, hooks, log, now=NOW, rng=random.Random(1), perf=m)
-    assert h.hook_id == "good"  # the winner comes back; the hook used yesterday rests
+    assert h.hook_id == "good"  # the winner comes back; the hook used 2 days ago rests
 
 
 def test_weighted_tags():
