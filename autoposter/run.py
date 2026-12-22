@@ -88,7 +88,8 @@ def api_name(platform: str) -> str:
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
             "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
-LIVE_DONE = ("sent", "posted", "scheduled")
+DRAFT = "draft sent"  # sent to the account's TikTok drafts, to finish by hand in the app
+LIVE_DONE = ("sent", "posted", "scheduled", DRAFT)
 DONE = LIVE_DONE + ("dry run",)
 SCHEDULE_AFTER = timedelta(minutes=20)  # slots further off than this go to Upload-Post's calendar
 
@@ -336,6 +337,8 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
         if p.endswith(MAIN) and not dry and settings.get("main_schedule_ahead_hours", "").strip():
             # Booked less far ahead, so a main Instagram winner reaches these accounts sooner.
             p_ahead = min(ahead, timedelta(hours=max(1.0, num(settings, "main_schedule_ahead_hours"))))
+        if p in draft_platforms(settings):
+            p_ahead = timedelta(0)  # drafts arrive at their time, so they're made when due
         weight, fixed = None, None
         if perf is not None:
             # Times lean toward this account's best hours; booked slots keep their times.
@@ -420,12 +423,21 @@ def _log_story(sheet, reel, platform, status, request_id, job_id, now, when=None
     return status
 
 
-def cancel_pending(sheet, rows: list[dict], now: datetime) -> None:
-    """While paused, takes scheduled posts back out of Upload-Post's calendar."""
+def draft_platforms(settings: dict) -> set[str]:
+    """TikTok accounts (tiktok, tiktok_main) whose posts go to drafts instead of posting."""
+    return {p.strip().lower() for p in settings.get("tiktok_drafts", "").split(",")
+            if p.strip().lower() in ("tiktok", "tiktok" + MAIN)}
+
+
+def cancel_pending(sheet, rows: list[dict], now: datetime, only: set[str] | None = None,
+                   why: str = "paused") -> None:
+    """Takes scheduled posts back out of Upload-Post's calendar (all, or only these accounts)."""
     if not os.environ.get("UPLOADPOST_API_KEY"):
         return
     from . import uploadpost
     for r in pending_jobs(rows, now):
+        if only is not None and r["platform"] not in only:
+            continue
         try:
             uploadpost.cancel(r["job_id"])
         except Exception as e:
@@ -435,7 +447,8 @@ def cancel_pending(sheet, rows: list[dict], now: datetime) -> None:
                               r["hook_id"], r["song"], r["hook"], r["caption"], "cancelled",
                               "", r["slot"], r["cut"], r["style"], r["intro"], r["job_id"],
                               r["post_at"]]])
-        print(f"Cancelled {r['platform']} {r['slot']} (paused)")
+        print(f"Cancelled {r['platform']} {r['slot']} ({why})")
+        r["status"] = "cancelled"
 
 
 def print_accounts() -> None:
@@ -544,6 +557,14 @@ def main(argv: list[str]) -> int:
         return 0
 
     rows = load_log_rows(sheet)
+    drafts = draft_platforms(settings)
+    if drafts and not dry:
+        # Posts booked earlier on these accounts would publish directly, so take them back.
+        try:
+            cancel_pending(sheet, rows, now, only=drafts, why="moved to drafts")
+            rows = load_log_rows(sheet)
+        except Exception as e:
+            print(f"Cancelling booked TikTok posts failed: {type(e).__name__}")
     learn = yes(settings.get("learn_from_results", "yes"))
     perf = load_performance(sheet, rows, now, settings["timezone"]) if learn else None
     if check_only:
@@ -685,12 +706,13 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         tries = sum(1 for r in rows if r["platform"] == platform and r["slot"] == slot.slot_id
                     and r["status"].startswith("failed"))
         key = hashlib.sha256(f"{slot.slot_id}-{platform}-{tries}".encode()).hexdigest()[:32]
-        later = slot.when > now + SCHEDULE_AFTER
+        draft = platform in draft_platforms(settings)
+        later = slot.when > now + SCHEDULE_AFTER and not draft
         try:
             resp = uploadpost.post(out, platform, cap["caption"], cap["youtube_title"],
                                    cap["youtube_tags"], key, settings["tiktok_privacy"],
                                    scheduled_date=slot.when if later else None,
-                                   external_id=f"{platform}-{slot.slot_id}",
+                                   external_id=f"{platform}-{slot.slot_id}", draft=draft,
                                    **({"user": settings["trial_reels_profile"].strip(),
                                        "share_mode": settings.get("trial_reels_share", "")}
                                       if platform == TRIAL else
@@ -698,7 +720,7 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
                                       else {}))
             request_id = str(resp.get("request_id") or "")
             job_id = str(resp.get("job_id") or "")
-            status = "scheduled" if later else "sent"
+            status = "scheduled" if later else DRAFT if draft else "sent"
             if later and not job_id:
                 status = f"failed: no job_id in {str(resp)[:150]}"
         except uploadpost.SetupError:

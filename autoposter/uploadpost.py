@@ -44,7 +44,7 @@ SETUP_CODES = ("profile_not_found", "invalid_api_key", "unauthorized")
 def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: list[str],
          idempotency_key: str, tiktok_privacy: str = "PUBLIC_TO_EVERYONE",
          scheduled_date: datetime | None = None, external_id: str = "",
-         user: str = "", share_mode: str = "") -> dict:
+         user: str = "", share_mode: str = "", draft: bool = False) -> dict:
     """Posts now, or at scheduled_date (UTC) when given. A scheduled post answers with a job_id.
     Trial reels go to `user` (the main account's profile) with an Instagram share_mode."""
     trial = platform == TRIAL
@@ -65,6 +65,9 @@ def post(video_path: str, platform: str, caption: str, yt_title: str, yt_tags: l
         data.append(("external_id", external_id))
     if platform == "tiktok":
         data += [("title", caption), ("tiktok_title", caption), ("privacy_level", tiktok_privacy)]
+        if draft:
+            # Lands in the account's TikTok drafts, to finish in the app (e.g. add the official sound).
+            data.append(("post_mode", "MEDIA_UPLOAD"))
     elif platform == "instagram" and story:
         data += [("title", caption), ("media_type", "STORIES")]
     elif platform == "instagram":
