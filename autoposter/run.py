@@ -515,6 +515,10 @@ def print_draft_status(rows: list[dict], now: datetime) -> None:
         for res in st.get("results") or []:
             parts.append(f"{res.get('platform')}: success={res.get('success')} "
                          f"{res.get('error_code') or ''} {_clean(res.get('message'))}".strip())
+            extra = {k: v for k, v in res.items()
+                     if k not in ("platform", "success", "message", "error_code")}
+            if extra:
+                parts.append("details: " + _clean(extra))
         if st.get("warnings"):
             parts.append(f"warnings: {_clean(st.get('warnings'))}")
         if st.get("message"):
