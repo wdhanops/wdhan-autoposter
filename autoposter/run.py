@@ -596,6 +596,16 @@ def main(argv: list[str]) -> int:
         return 0
 
     sync_clips(gs, sheet, os.environ["CLIPS_FOLDER_ID"], now)
+    if not dry:
+        # Posts already booked with a clip that's now switched off are taken back.
+        active = {c.clip_id for c in load_clips(sheet)[0]}
+        off = [r for r in pending_jobs(rows, now) if r["clip_id"] and r["clip_id"] not in active]
+        if off:
+            try:
+                cancel_pending(sheet, off, now, why="clip switched off")
+                rows = load_log_rows(sheet)
+            except Exception as e:
+                print(f"Cancelling posts of switched-off clips failed: {type(e).__name__}")
     intros = []
     if os.environ.get("INTROS_FOLDER_ID"):
         sync_intros(gs, sheet, os.environ["INTROS_FOLDER_ID"], now)
