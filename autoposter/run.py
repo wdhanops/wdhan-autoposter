@@ -114,16 +114,33 @@ def num(settings: dict, key: str) -> float:
 
 
 def sync_clips(gs, sheet, folder_id: str, now: datetime) -> None:
-    """Add any new video in a song subfolder to the Clips tab, switched on."""
-    known = {r[0] for r in sheet.rows("Clips") if r}
-    new_rows = []
-    for sub in google_io.list_videos(gs, folder_id):
-        if sub["mimeType"] != "application/vnd.google-apps.folder":
-            continue
-        for f in google_io.list_videos(gs, sub["id"]):
-            if f["mimeType"].startswith("video/") and f["id"] not in known:
-                new_rows.append([f["id"], f["name"], sub["name"], "Y", now.strftime("%Y-%m-%d"), ""])
+    """Add any new video in a song subfolder to the Clips tab, switched on, and switch off
+    any clip that is no longer in the folders (deleted files can still be downloaded)."""
+    existing = sheet.rows("Clips")
+    known = {r[0] for r in existing if r}
+    present, new_rows = set(), []
+    listed_ok = True
+    try:
+        for sub in google_io.list_videos(gs, folder_id):
+            if sub["mimeType"] != "application/vnd.google-apps.folder":
+                continue
+            for f in google_io.list_videos(gs, sub["id"]):
+                if f["mimeType"].startswith("video/"):
+                    present.add(f["id"])
+                    if f["id"] not in known:
+                        new_rows.append([f["id"], f["name"], sub["name"], "Y",
+                                         now.strftime("%Y-%m-%d"), ""])
+    except Exception as e:
+        listed_ok = False
+        print(f"Couldn't list the Clips folder: {type(e).__name__}")
     sheet.append("Clips", new_rows)
+    if not listed_ok or not present:
+        return  # never switch everything off over a listing problem
+    for i, r in enumerate(existing, start=2):
+        r = r + [""] * (4 - len(r))
+        if r[0] and r[0] not in present and (not r[3].strip() or yes(r[3])):
+            sheet.set_cell("Clips", f"D{i}", "N (removed from Drive)")
+            print(f"Clip row {i} switched off: no longer in the Clips folder")
 
 
 def sync_intros(gs, sheet, folder_id: str, now: datetime) -> None:

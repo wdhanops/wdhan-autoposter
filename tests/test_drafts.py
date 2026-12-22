@@ -47,3 +47,31 @@ def test_draft_mode_sent(monkeypatch, tmp_path):
     assert ("post_mode", "MEDIA_UPLOAD") in sent["data"]
     uploadpost.post(str(f), "tiktok", "cap", "t", [], "key")
     assert ("post_mode", "MEDIA_UPLOAD") not in sent["data"]
+
+
+def test_removed_clips_switch_off(monkeypatch):
+    class S:
+        def __init__(self):
+            self.cells, self.added = {}, []
+
+        def rows(self, tab):
+            return [["a", "a.mp4", "Lift Off", "Y"], ["gone", "g.mp4", "Lift Off", "Y"],
+                    ["off", "o.mp4", "Lift Off", "N"]]
+
+        def append(self, tab, rows):
+            self.added += rows
+
+        def set_cell(self, tab, a1, v):
+            self.cells[a1] = v
+
+    def lv(gs, fid):
+        if fid == "root":
+            return [{"id": "sub", "name": "Lift Off", "mimeType": "application/vnd.google-apps.folder"}]
+        return [{"id": "a", "name": "a.mp4", "mimeType": "video/mp4"},
+                {"id": "new", "name": "n.mp4", "mimeType": "video/mp4"}]
+
+    monkeypatch.setattr(run.google_io, "list_videos", lv)
+    sh = S()
+    run.sync_clips(None, sh, "root", NOW)
+    assert sh.cells == {"D3": "N (removed from Drive)"}
+    assert [r[0] for r in sh.added] == ["new"]
