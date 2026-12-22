@@ -88,6 +88,7 @@ def api_name(platform: str) -> str:
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
             "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
+PLANNED = "planned"  # a draft's time, chosen ahead and kept, so it comes due at that time
 DRAFT = "draft sent"  # sent to the account's TikTok drafts, to finish by hand in the app
 LIVE_DONE = ("sent", "posted", "scheduled", DRAFT)
 DONE = LIVE_DONE + ("dry run",)
@@ -361,7 +362,8 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
             # Times lean toward this account's best hours; booked slots keep their times.
             weight = perf.time_weight(p)
             fixed = {r["slot"]: r["post_when"] for r in rows
-                     if r["platform"] == p and r["slot"] in done and r.get("post_when")}
+                     if r["platform"] == p and r.get("post_when")
+                     and (r["slot"] in done or r["status"] == PLANNED)}
         slots = schedule.upcoming(now, p, n, done, settings["timezone"],
                                   settings["window_start"], settings["window_end"], p_ahead,
                                   weight=weight, fixed=fixed)
@@ -438,6 +440,27 @@ def _log_story(sheet, reel, platform, status, request_id, job_id, now, when=None
                           when.strftime("%Y-%m-%dT%H:%M:%S%z")]])
     print(f"{platform} {reel['slot']}: story of the reel -> {status}")
     return status
+
+
+def plan_drafts(sheet, settings: dict, rows: list[dict], n_clips: int, now: datetime,
+                perf=None) -> int:
+    """Chooses the times of the next day's drafts once and writes them to the Log as
+    'planned', so each comes due at its time (open slots are otherwise placed after
+    'now' on every run and never come due)."""
+    drafts = draft_platforms(settings)
+    if not drafts:
+        return 0
+    plan = dict(settings, tiktok_drafts="")  # plan like ordinary booked posts
+    planned = {(r["platform"], r["slot"]) for r in rows if r["status"] == PLANNED}
+    new = []
+    for p, s in due_now(plan, rows, n_clips, now, False, False, perf):
+        if p in drafts and (p, s.slot_id) not in planned and s.when > now:
+            new.append([now.strftime("%Y-%m-%dT%H:%M:%S%z"), p, "", "", "", "", "", PLANNED,
+                        "", s.slot_id, "", "", "", "", s.when.strftime("%Y-%m-%dT%H:%M:%S%z")])
+    sheet.append("Log", new)
+    for r in new:
+        print(f"Draft planned: {r[1]} {r[9]} at {r[14]}")
+    return len(new)
 
 
 def draft_platforms(settings: dict) -> set[str]:
@@ -584,6 +607,13 @@ def main(argv: list[str]) -> int:
             print(f"Cancelling booked TikTok posts failed: {type(e).__name__}")
     learn = yes(settings.get("learn_from_results", "yes"))
     perf = load_performance(sheet, rows, now, settings["timezone"]) if learn else None
+    if drafts and not dry:
+        try:
+            n_clips = len(load_clips(sheet)[0])
+            if plan_drafts(sheet, settings, rows, n_clips, now, perf):
+                rows = load_log_rows(sheet)
+        except Exception as e:  # never stop posting over this
+            print(f"Planning TikTok drafts failed: {type(e).__name__}: {e}")
     if check_only:
         print_accounts()
         clips, _ = load_clips(sheet)

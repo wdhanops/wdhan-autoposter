@@ -75,3 +75,34 @@ def test_removed_clips_switch_off(monkeypatch):
     run.sync_clips(None, sh, "root", NOW)
     assert sh.cells == {"D3": "N (removed from Drive)"}
     assert [r[0] for r in sh.added] == ["new"]
+
+
+def test_planned_drafts_come_due():
+    class S:
+        def __init__(self):
+            self.log = []
+
+        def append(self, tab, rows):
+            self.log += rows
+
+    sh = S()
+    rows = []
+    n = run.plan_drafts(sh, SETTINGS, rows, 25, NOW)
+    assert n > 0
+    # Read the planned rows back as the Log would give them.
+    for r in sh.log:
+        d = dict(zip(run.LOG_COLS, r))
+        d["when"] = run.google_io.parse_time(d["time"])
+        d["post_when"] = run.google_io.parse_time(d["post_at"])
+        rows.append(d)
+    first = min(rows, key=lambda r: r["post_when"])
+    # Before its time: not due. Just after: due, at the planned time.
+    before = run.due_now(SETTINGS, rows, 25, first["post_when"] - timedelta(minutes=30), False)
+    assert (first["platform"], first["slot"]) not in [(p, s.slot_id) for p, s in before]
+    after = run.due_now(SETTINGS, rows, 25, first["post_when"] + timedelta(minutes=20), False)
+    hit = [s for p, s in after if (p, s.slot_id) == (first["platform"], first["slot"])]
+    assert hit and hit[0].when == first["post_when"]
+    # Planning again adds nothing new for the same slots.
+    sh2 = S()
+    run.plan_drafts(sh2, SETTINGS, rows, 25, NOW)
+    assert not {(r[1], r[9]) for r in sh2.log} & {(r["platform"], r["slot"]) for r in rows}
