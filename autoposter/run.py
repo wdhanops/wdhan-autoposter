@@ -491,6 +491,37 @@ def cancel_pending(sheet, rows: list[dict], now: datetime, only: set[str] | None
         r["status"] = "cancelled"
 
 
+def _clean(text) -> str:
+    """Status text without links or handles, since run logs are public."""
+    import re
+    t = re.sub(r"https?://\S+", "[link]", str(text or ""))
+    return re.sub(r"@[\w.]+", "@[account]", t)[:200]
+
+
+def print_draft_status(rows: list[dict], now: datetime) -> None:
+    """What Upload-Post says happened to the TikTok drafts sent in the last two days."""
+    if not os.environ.get("UPLOADPOST_API_KEY"):
+        return
+    from . import uploadpost
+    for r in rows:
+        if r["status"] != DRAFT or not r["request_id"] or now - r["when"] > timedelta(hours=48):
+            continue
+        try:
+            st = uploadpost.status(r["request_id"])
+        except Exception as e:
+            print(f"Draft {r['platform']} {r['slot']}: status check failed ({type(e).__name__})")
+            continue
+        parts = [f"status {st.get('status')}"]
+        for res in st.get("results") or []:
+            parts.append(f"{res.get('platform')}: success={res.get('success')} "
+                         f"{res.get('error_code') or ''} {_clean(res.get('message'))}".strip())
+        if st.get("warnings"):
+            parts.append(f"warnings: {_clean(st.get('warnings'))}")
+        if st.get("message"):
+            parts.append(_clean(st.get("message")))
+        print(f"Draft {r['platform']} {r['slot']}: " + " | ".join(parts))
+
+
 def print_accounts() -> None:
     """Lists what each Upload-Post profile has connected, so a new account can be checked."""
     if not os.environ.get("UPLOADPOST_API_KEY"):
@@ -616,6 +647,7 @@ def main(argv: list[str]) -> int:
             print(f"Planning TikTok drafts failed: {type(e).__name__}: {e}")
     if check_only:
         print_accounts()
+        print_draft_status(rows, now)
         clips, _ = load_clips(sheet)
         due = due_now(settings, rows, len(clips), now, force, dry, perf)
         stories = [] if dry else stories_due(settings, rows, now)

@@ -106,6 +106,14 @@ def _headers() -> dict:
     return {"Authorization": f"Apikey {os.environ['UPLOADPOST_API_KEY']}"}
 
 
+def status(request_id: str) -> dict:
+    """Upload-Post's status for one async upload."""
+    r = requests.get(f"{BASE}/uploadposts/status", headers=_headers(),
+                     params={"request_id": request_id}, timeout=30)
+    return r.json() if r.headers.get("content-type", "").startswith("application/json") else {
+        "status": f"http {r.status_code}"}
+
+
 def cancel(job_id: str) -> None:
     """Cancels a scheduled post that hasn't gone out yet."""
     r = requests.delete(f"{BASE}/uploadposts/schedule/{job_id}", headers=_headers(), timeout=60)
