@@ -491,11 +491,12 @@ def cancel_pending(sheet, rows: list[dict], now: datetime, only: set[str] | None
         r["status"] = "cancelled"
 
 
-def _clean(text) -> str:
+def _clean(text, limit: int = 200) -> str:
     """Status text without links or handles, since run logs are public."""
     import re
     t = re.sub(r"https?://\S+", "[link]", str(text or ""))
-    return re.sub(r"@[\w.]+", "@[account]", t)[:200]
+    t = re.sub(r"[\w.+-]+@[\w.-]+", "[email]", t)
+    return re.sub(r"@[\w.]+", "@[account]", t)[:limit]
 
 
 def print_draft_status(rows: list[dict], now: datetime) -> None:
@@ -516,9 +517,11 @@ def print_draft_status(rows: list[dict], now: datetime) -> None:
             parts.append(f"{res.get('platform')}: success={res.get('success')} "
                          f"{res.get('error_code') or ''} {_clean(res.get('message'))}".strip())
             extra = {k: v for k, v in res.items()
-                     if k not in ("platform", "success", "message", "error_code")}
+                     if k not in ("platform", "success", "message", "error_code", "user_email",
+                                  "profile_username", "upload_timestamp", "media_type")
+                     and "email" not in k and "user" not in k}
             if extra:
-                parts.append("details: " + _clean(extra))
+                parts.append("details: " + _clean(extra, 600))
         if st.get("warnings"):
             parts.append(f"warnings: {_clean(st.get('warnings'))}")
         if st.get("message"):
