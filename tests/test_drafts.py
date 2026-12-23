@@ -106,3 +106,15 @@ def test_planned_drafts_come_due():
     sh2 = S()
     run.plan_drafts(sh2, SETTINGS, rows, 25, NOW)
     assert not {(r[1], r[9]) for r in sh2.log} & {(r["platform"], r["slot"]) for r in rows}
+
+
+def test_tiktok_own_posts_per_day_and_favor_platforms():
+    s = dict(SETTINGS, tiktok_drafts="", main_platforms="", platforms="tiktok,instagram",
+             tiktok_posts_per_day="5", posts_per_day="3", schedule_ahead_hours="72")
+    due = run.due_now(s, [], 25, NOW, force=False)
+    day = (NOW + timedelta(days=1)).astimezone(run.schedule.ZoneInfo("America/New_York")).date().isoformat()
+    tk = [x for p, x in due if p == "tiktok" and x.slot_id.startswith(day)]
+    ig = [x for p, x in due if p == "instagram" and x.slot_id.startswith(day)]
+    assert len(tk) == 5 and len(ig) == 3
+    assert run.favor_platforms({}) == {"instagram_trial"}
+    assert run.favor_platforms({"favor_platforms": "instagram_trial, tiktok"}) == {"instagram_trial", "tiktok"}

@@ -348,7 +348,9 @@ def due_now(settings: dict, rows: list[dict], n_clips: int, now: datetime,
     due = []
     for p in platforms:
         key = ("trial_reels_per_day" if p == TRIAL else
-               "main_posts_per_day" if p.endswith(MAIN) else "posts_per_day")
+               "main_posts_per_day" if p.endswith(MAIN) else
+               f"{p}_posts_per_day" if settings.get(f"{p}_posts_per_day", "").strip()
+               else "posts_per_day")
         n = per_day(settings, n_clips, key)
         done = done_slots(rows, p, dry)
         p_ahead = ahead
@@ -461,6 +463,12 @@ def plan_drafts(sheet, settings: dict, rows: list[dict], n_clips: int, now: date
     for r in new:
         print(f"Draft planned: {r[1]} {r[9]} at {r[14]}")
     return len(new)
+
+
+def favor_platforms(settings: dict) -> set[str]:
+    """Accounts where trial_favor applies (main Instagram trial reels unless set)."""
+    text = settings.get("favor_platforms", "").strip()
+    return {p.strip().lower() for p in text.split(",") if p.strip()} if text else {TRIAL}
 
 
 def draft_platforms(settings: dict) -> set[str]:
@@ -750,7 +758,7 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     if not choice:
         choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
                              mix=picker.parse_mix(settings.get("song_mix", "")) or None, perf=perf,
-                             favor=favor if platform == TRIAL else None)
+                             favor=favor if platform in favor_platforms(settings) else None)
     if not choice:
         print(f"{platform}: no clip and hook pair available")
         return "skipped"
