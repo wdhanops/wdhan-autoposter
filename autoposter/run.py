@@ -315,6 +315,18 @@ def done_slots(rows: list[dict], platform: str, dry: bool = False) -> set[str]:
     return done
 
 
+def current_rows(rows: list[dict]) -> list[dict]:
+    """Each post's latest Log row, so a post that was booked and later cancelled
+    (or re-picked) no longer counts as posted."""
+    latest, loose = {}, []
+    for r in rows:
+        if r.get("slot"):
+            latest[(r["platform"], r["slot"])] = r
+        else:
+            loose.append(r)
+    return loose + list(latest.values())
+
+
 def pending_jobs(rows: list[dict], now: datetime) -> list[dict]:
     """Scheduled posts that haven't gone out yet and weren't cancelled."""
     latest = {}
@@ -483,7 +495,8 @@ def recheck_booked(sheet, settings: dict, rows: list[dict], clips, now: datetime
     account's posts a day, or a clip too close to an earlier post of the same scene,
     clip or hook on that account. The slot reopens and gets a fresh pick."""
     scenes = scene_map(clips)
-    counted = [r for r in rows if r["status"] in LIVE_DONE and not r["platform"].endswith(STORY)]
+    counted = [r for r in current_rows(rows)
+               if r["status"] in LIVE_DONE and not r["platform"].endswith(STORY)]
     bad = []
     for r in sorted(pending_jobs(rows, now), key=lambda r: r["post_when"]):
         p = r["platform"]
@@ -754,7 +767,8 @@ def main(argv: list[str]) -> int:
 
     counted = DONE if dry else LIVE_DONE
     log = [picker.LogEntry(r["post_when"], r["platform"], r["clip_id"], r["hook_id"], r["song"])
-           for r in rows if r["status"] in counted and not r["platform"].endswith(STORY)]
+           for r in current_rows(rows)
+           if r["status"] in counted and not r["platform"].endswith(STORY)]
     rng = random.Random()
     out_dir = os.environ.get("OUTPUT_DIR")
     failures = 0

@@ -62,3 +62,11 @@ def test_recheck_booked(monkeypatch):
     assert run.recheck_booked(None, s, rows, clips, NOW) == 2
     assert {(r["platform"], r["slot"]) for r in got} == {("tiktok", "2026-12-24#2"),
                                                          ("tiktok", "2026-12-24#5")}
+
+
+def test_cancelled_posts_dont_count():
+    rows = [{"platform": "tiktok", "slot": "s1", "status": "scheduled"},
+            {"platform": "tiktok", "slot": "s1", "status": "cancelled"},
+            {"platform": "tiktok", "slot": "s2", "status": "sent"}]
+    cur = run.current_rows(rows)
+    assert sorted((r["slot"], r["status"]) for r in cur) == [("s1", "cancelled"), ("s2", "sent")]
