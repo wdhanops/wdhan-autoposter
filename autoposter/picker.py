@@ -41,6 +41,7 @@ class Clip:
     song: str
     added: datetime | None = None
     name: str = ""
+    scene: str = ""  # files that show the same footage share a scene
 
 
 @dataclass(frozen=True)
@@ -69,15 +70,21 @@ def _fits(clip: Clip, hook: Hook) -> bool:
 
 
 def too_close(platform: str, clip_id: str, hook_id: str, log: list[LogEntry],
-              now: datetime) -> bool:
-    """True if posting this pair on this account now would be a near-copy of a recent post."""
+              now: datetime, scenes: dict[str, str] | None = None,
+              scene_days: float = 0) -> bool:
+    """True if posting this pair on this account now would be a near-copy of a recent post.
+    Clips that share a scene (same footage, different files) count as the same clip, and
+    with scene_days a scene waits that many days on this account."""
+    scenes = scenes or {}
+    mine = scenes.get(clip_id) or clip_id
+    clip_gap = max(timedelta(hours=CLIP_MIN_HOURS), timedelta(days=scene_days))
     for e in log:
         if e.platform != platform:
             continue
         gap = abs(now - e.when)
         if e.clip_id == clip_id and e.hook_id == hook_id and gap < timedelta(days=PAIR_MIN_DAYS):
             return True
-        if e.clip_id == clip_id and gap < timedelta(hours=CLIP_MIN_HOURS):
+        if (scenes.get(e.clip_id) or e.clip_id) == mine and gap < clip_gap:
             return True
         if e.hook_id == hook_id and gap < timedelta(hours=HOOK_MIN_HOURS):
             return True
@@ -137,13 +144,17 @@ def next_song(platform: str, mix: dict[str, float], log: list[LogEntry],
 def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry],
          now: datetime | None = None, rng: random.Random | None = None,
          mix: dict[str, float] | None = None, perf=None,
-         favor: dict[str, float] | None = None) -> tuple[Clip, Hook] | None:
+         favor: dict[str, float] | None = None, scene_days: float = 0,
+         _scenes: dict[str, str] | None = None) -> tuple[Clip, Hook] | None:
     now = now or datetime.now(timezone.utc)
     rng = rng or random.Random()
+    scenes = _scenes if _scenes is not None else {c.clip_id: _norm(c.scene) for c in clips
+                                                  if c.scene.strip()}
     if mix:
         for song in next_song(platform, mix, log, rng):
             mine = [c for c in clips if _norm(c.song) == song]
-            got = pick(platform, mine, hooks, log, now, rng, perf=perf, favor=favor) if mine else None
+            got = (pick(platform, mine, hooks, log, now, rng, perf=perf, favor=favor,
+                        scene_days=scene_days, _scenes=scenes) if mine else None)
             if got:
                 return got
         return None
@@ -163,7 +174,7 @@ def pick(platform: str, clips: list[Clip], hooks: list[Hook], log: list[LogEntry
     def score(pair, rest_hook: int, rest_clip: int, cross: bool,
               repeat_days: int = 0) -> float | None:
         c, h = pair
-        if too_close(platform, c.clip_id, h.hook_id, log, now):
+        if too_close(platform, c.clip_id, h.hook_id, log, now, scenes, scene_days):
             return None
         if cross and (c.clip_id, h.hook_id) in used_anywhere_24h:
             return None

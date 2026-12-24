@@ -256,10 +256,10 @@ def load_hooks(sheet, font: str | None, styles: list | None = None) -> list[pick
 def load_clips(sheet) -> tuple[list[picker.Clip], dict[str, str]]:
     clips, notes = [], {}
     for r in sheet.rows("Clips"):
-        r = r + [""] * (6 - len(r))
+        r = r + [""] * (7 - len(r))
         if not r[0] or (r[3].strip() and not yes(r[3])):
             continue
-        clips.append(picker.Clip(r[0], r[2], google_io.parse_time(r[4]), r[1]))
+        clips.append(picker.Clip(r[0], r[2], google_io.parse_time(r[4]), r[1], r[6].strip()))
         notes[r[0]] = r[5]
     return clips, notes
 
@@ -465,6 +465,56 @@ def plan_drafts(sheet, settings: dict, rows: list[dict], n_clips: int, now: date
     return len(new)
 
 
+def scene_days(settings, platform: str) -> float:
+    """Days the same scene waits on this account (e.g. tiktok_scene_rest_days)."""
+    settings = settings or {}
+    try:
+        return max(0.0, float(settings.get(f"{platform}_scene_rest_days", "") or 0))
+    except ValueError:
+        return 0.0
+
+
+def scene_map(clips) -> dict[str, str]:
+    return {c.clip_id: c.scene.strip().lower() for c in clips if c.scene.strip()}
+
+
+def recheck_booked(sheet, settings: dict, rows: list[dict], clips, now: datetime) -> int:
+    """Takes back booked posts that the current rules wouldn't allow: a slot past the
+    account's posts a day, or a clip too close to an earlier post of the same scene,
+    clip or hook on that account. The slot reopens and gets a fresh pick."""
+    scenes = scene_map(clips)
+    counted = [r for r in rows if r["status"] in LIVE_DONE and not r["platform"].endswith(STORY)]
+    bad = []
+    for r in sorted(pending_jobs(rows, now), key=lambda r: r["post_when"]):
+        p = r["platform"]
+        if p.endswith(STORY):
+            continue
+        key = ("trial_reels_per_day" if p == TRIAL else
+               "main_posts_per_day" if p.endswith(MAIN) else
+               f"{p}_posts_per_day" if settings.get(f"{p}_posts_per_day", "").strip()
+               else "posts_per_day")
+        try:
+            n = int(r["slot"].rsplit("#", 1)[1])
+        except (IndexError, ValueError):
+            n = 0
+        over = n > per_day(settings, len(clips), key)
+        earlier = [picker.LogEntry(x["post_when"], x["platform"], x["clip_id"], x["hook_id"],
+                                   x["song"]) for x in counted
+                   if x["platform"] == p and x["post_when"] < r["post_when"]
+                   and (x["platform"], x["slot"]) != (p, r["slot"]) and x not in bad]
+        close = picker.too_close(p, r["clip_id"], r["hook_id"], earlier, r["post_when"],
+                                 scenes, scene_days(settings, p))
+        if over or close:
+            bad.append(r)
+    if bad:
+        # Stories that go with a taken-back reel are taken back too.
+        reels = {(r["platform"], r["slot"]) for r in bad}
+        bad += [r for r in pending_jobs(rows, now) if r["platform"].endswith(STORY)
+                and (r["platform"][:-len(STORY)], r["slot"]) in reels]
+        cancel_pending(sheet, bad, now, why="too close to an earlier post or over the day's count")
+    return len(bad)
+
+
 def favor_platforms(settings: dict) -> set[str]:
     """Accounts where trial_favor applies (main Instagram trial reels unless set)."""
     text = settings.get("favor_platforms", "").strip()
@@ -594,7 +644,7 @@ def trial_winners(sheet, now: datetime) -> list[tuple[str, str, int]]:
     return sorted(out, key=lambda x: -x[2])
 
 
-def winner_for(platform: str, winners, clips, hooks, log, when: datetime):
+def winner_for(platform: str, winners, clips, hooks, log, when: datetime, settings=None):
     """The best recent trial winner this main account hasn't posted yet, if it's allowed."""
     by_clip = {c.clip_id: c for c in clips}
     by_hook = {h.hook_id: h for h in hooks}
@@ -605,7 +655,8 @@ def winner_for(platform: str, winners, clips, hooks, log, when: datetime):
         if any(e.platform == platform and (e.clip_id, e.hook_id) == (clip_id, hook_id)
                for e in log):
             continue  # already sent here
-        if picker.too_close(platform, clip_id, hook_id, log, when):
+        if picker.too_close(platform, clip_id, hook_id, log, when, scene_map(clips),
+                            scene_days(settings, platform)):
             continue
         return c, h
     return None
@@ -674,6 +725,11 @@ def main(argv: list[str]) -> int:
 
     sync_clips(gs, sheet, os.environ["CLIPS_FOLDER_ID"], now)
     if not dry:
+        try:
+            if recheck_booked(sheet, settings, rows, load_clips(sheet)[0], now):
+                rows = load_log_rows(sheet)
+        except Exception as e:
+            print(f"Rechecking booked posts failed: {type(e).__name__}: {e}")
         # Posts already booked with a clip that's now switched off are taken back.
         active = {c.clip_id for c in load_clips(sheet)[0]}
         off = [r for r in pending_jobs(rows, now) if r["clip_id"] and r["clip_id"] not in active]
@@ -752,13 +808,14 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     post_at = max(now, slot.when)
     choice = None
     if platform.endswith(MAIN) and winners:
-        choice = winner_for(platform, winners, clips, hooks, log, post_at)
+        choice = winner_for(platform, winners, clips, hooks, log, post_at, settings)
         if choice:
             print(f"{platform}: sending on a main Instagram winner")
     if not choice:
         choice = picker.pick(platform, clips, hooks, log, now=post_at, rng=rng,
                              mix=picker.parse_mix(settings.get("song_mix", "")) or None, perf=perf,
-                             favor=favor if platform in favor_platforms(settings) else None)
+                             favor=favor if platform in favor_platforms(settings) else None,
+                             scene_days=scene_days(settings, platform))
     if not choice:
         print(f"{platform}: no clip and hook pair available")
         return "skipped"

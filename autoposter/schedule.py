@@ -104,7 +104,9 @@ def learned_plan(day: date, platform: str, per_day: int, tz: str, window_start: 
         if not cands:
             break
         ok = [c for c in cands
-              if all(abs(c - x) >= gap + timedelta(minutes=STEP_MIN) for x in taken)] or cands
+              if all(abs(c - x) >= gap + timedelta(minutes=STEP_MIN) for x in taken)]
+        if not ok:
+            break  # no room left today without bunching posts together
         if weight is None or rng.random() < EXPLORE:
             pick = rng.choice(ok)
         else:
