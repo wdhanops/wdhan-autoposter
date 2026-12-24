@@ -702,6 +702,13 @@ def main(argv: list[str]) -> int:
             rows = load_log_rows(sheet)
         except Exception as e:
             print(f"Cancelling booked TikTok posts failed: {type(e).__name__}")
+    if not dry:
+        # Booked posts that the current rules wouldn't allow are taken back and re-picked.
+        try:
+            if recheck_booked(sheet, settings, rows, load_clips(sheet)[0], now):
+                rows = load_log_rows(sheet)
+        except Exception as e:
+            print(f"Rechecking booked posts failed: {type(e).__name__}: {e}")
     learn = yes(settings.get("learn_from_results", "yes"))
     perf = load_performance(sheet, rows, now, settings["timezone"]) if learn else None
     if drafts and not dry:
@@ -725,11 +732,6 @@ def main(argv: list[str]) -> int:
 
     sync_clips(gs, sheet, os.environ["CLIPS_FOLDER_ID"], now)
     if not dry:
-        try:
-            if recheck_booked(sheet, settings, rows, load_clips(sheet)[0], now):
-                rows = load_log_rows(sheet)
-        except Exception as e:
-            print(f"Rechecking booked posts failed: {type(e).__name__}: {e}")
         # Posts already booked with a clip that's now switched off are taken back.
         active = {c.clip_id for c in load_clips(sheet)[0]}
         off = [r for r in pending_jobs(rows, now) if r["clip_id"] and r["clip_id"] not in active]
