@@ -31,6 +31,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from . import captions, google_io, performance, picker, render, schedule, stats
@@ -87,7 +88,8 @@ def api_name(platform: str) -> str:
     return platform
 # Log tab columns
 LOG_COLS = ["time", "platform", "clip_id", "hook_id", "song", "hook", "caption",
-            "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at"]
+            "status", "request_id", "slot", "cut", "style", "intro", "job_id", "post_at",
+            "grade"]
 PLANNED = "planned"  # a draft's time, chosen ahead and kept, so it comes due at that time
 DRAFT = "draft sent"  # sent to the account's TikTok drafts, to finish by hand in the app
 LIVE_DONE = ("sent", "posted", "scheduled", DRAFT)
@@ -203,17 +205,30 @@ def load_fonts(gs, folder_id: str, work: str) -> dict[str, str]:
     return fonts
 
 
+def pick_grade(settings: dict, rng: random.Random) -> str:
+    """The colour grade for one post: the grade setting (e.g. moody) on grade_share percent
+    of posts, "none" on the rest, so the Scoreboard can compare the two."""
+    name = settings.get("grade", "").strip().lower()
+    if name not in render.GRADES:
+        return "none"
+    try:
+        share = float(settings.get("grade_share", "50").strip().rstrip("%") or 50)
+    except ValueError:
+        share = 50.0
+    return name if rng.uniform(0, 100) < share else "none"
+
+
 def load_styles(sheet, fonts: dict[str, str]) -> list[render.Style]:
     """Active looks from the Styles tab. Problems go in its Notes column (K).
     With no usable rows, the built-in looks are used."""
     styles = []
     for i, r in enumerate(sheet.rows("Styles"), start=2):
-        r = r + [""] * (11 - len(r))
+        r = r + [""] * (12 - len(r))
         if not any(c.strip() for c in r[:10]):
             continue
         if r[1].strip() and not yes(r[1]):
             continue
-        style, note = render.style_from_row(r[:10], fonts)
+        style, note = render.style_from_row(r[:10], fonts, effect=r[11])
         if note != r[10].strip():
             sheet.set_cell("Styles", f"K{i}", note)
         if style:
@@ -419,7 +434,8 @@ def post_story(gs, sheet, reel: dict, styles, work, now, rows) -> str:
         except ValueError:
             a, b = 0.0, render.duration(src)
         style = next((st for st in styles if st.name == reel["style"]), styles[0])
-        p = render.Plan(a, b - a, style, None)
+        p = render.Plan(a, b - a, style, None, grade=reel.get("grade", "") if
+                        reel.get("grade", "") in render.GRADES else "")
         render.render(src, reel["hook"], path, p)
         if render.check_output(path, p.total):
             status = "skipped: story video failed its checks"
@@ -451,7 +467,7 @@ def _log_story(sheet, reel, platform, status, request_id, job_id, now, when=None
     sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), platform, reel["clip_id"],
                           reel["hook_id"], reel["song"], reel["hook"], reel["caption"], status,
                           request_id, reel["slot"], reel["cut"], reel["style"], "", job_id,
-                          when.strftime("%Y-%m-%dT%H:%M:%S%z")]])
+                          when.strftime("%Y-%m-%dT%H:%M:%S%z"), reel.get("grade", "")]])
     print(f"{platform} {reel['slot']}: story of the reel -> {status}")
     return status
 
@@ -557,7 +573,7 @@ def cancel_pending(sheet, rows: list[dict], now: datetime, only: set[str] | None
         sheet.append("Log", [[now.strftime("%Y-%m-%dT%H:%M:%S%z"), r["platform"], r["clip_id"],
                               r["hook_id"], r["song"], r["hook"], r["caption"], "cancelled",
                               "", r["slot"], r["cut"], r["style"], r["intro"], r["job_id"],
-                              r["post_at"]]])
+                              r["post_at"], r.get("grade", "")]])
         print(f"Cancelled {r['platform']} {r['slot']} ({why})")
         r["status"] = "cancelled"
 
@@ -861,11 +877,13 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
     out = os.path.join(work, f"{platform}-{slot.slot_id.replace('#', '-')}.mp4")
     problems = ["not rendered"]
     p = None
+    grade = pick_grade(settings, rng)
     for _ in range(2):  # one retry with a different look if the first fails the checks
         fitting = [st for st in (styles or render.STYLES) if render.hook_fits(hook.text, style=st)]
         p = render.plan(src, last_style, rng, intro,
                         fitting or None, num(settings, "hook_full_share"),
                         num(settings, "hook_min_seconds"), num(settings, "hook_max_seconds"))
+        p = replace(p, grade="" if grade == "none" else grade)
         render.render(src, hook.text, out, p)
         problems = render.check_output(out, p.total)
         if not problems:
@@ -912,12 +930,13 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
                           hook.hook_id, clip.song, hook.text, cap["caption"], status,
                           request_id, slot.slot_id, cut, p.style.name if p else "",
                           intro_row["id"] if intro_row else "", job_id,
-                          post_at.strftime("%Y-%m-%dT%H:%M:%S%z")]])
+                          post_at.strftime("%Y-%m-%dT%H:%M:%S%z"), grade]])
     if status in DONE:
         log.append(picker.LogEntry(post_at, platform, clip.clip_id, hook.hook_id, clip.song))
     rows.append({"when": now, "post_when": post_at, "intro": intro_row["id"] if intro_row else "",
                  "platform": platform, "clip_id": clip.clip_id, "cut": cut,
-                 "style": p.style.name if p else "", "slot": slot.slot_id, "status": status})
+                 "style": p.style.name if p else "", "slot": slot.slot_id, "status": status,
+                 "grade": grade})
     print(f"{platform} {slot.slot_id}: {clip.song} / {hook.hook_id} / {p.describe() if p else ''}"
           f" -> {status}")
     return status

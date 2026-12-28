@@ -29,7 +29,7 @@ FIRM_POSTS = 5          # below this, a score is marked early
 
 STATS_COLS = ["posted", "platform", "song", "clip", "clip_id", "hook_id", "hook", "tags",
               "views", "likes", "comments", "shares", "saves", "link", "updated", "request_id",
-              "note", "slot", "job_id"]
+              "note", "slot", "job_id", "style", "grade"]
 NUM = ("views", "likes", "comments", "shares", "saves")
 
 
@@ -116,7 +116,8 @@ def build_stats(log_rows: list[dict], old: dict[tuple, dict], clip_names: dict[s
                     "song": r["song"], "clip": clip_names.get(r["clip_id"], r["clip_id"]),
                     "clip_id": r["clip_id"], "hook_id": r["hook_id"], "hook": r["hook"],
                     "tags": " ".join(tags_of(r["caption"])), "slot": k[1],
-                    "job_id": r.get("job_id", "")})
+                    "job_id": r.get("job_id", ""), "style": r.get("style", ""),
+                    "grade": r.get("grade", "")})
         row["request_id"] = r.get("request_id") or row.get("request_id", "")
         updated = _parse(row.get("updated", ""))
         if not row["request_id"]:
@@ -155,6 +156,9 @@ def _parse(v: str) -> datetime | None:
         return None
 
 
+GRADE_NAMES = {"none": "Original (no grade)", "moody": "Moody grade"}
+
+
 def scoreboard(stats: list[dict], now: datetime, model=None) -> list[list]:
     """Rows for the Scoreboard tab: clips, then hooks, then hashtags, best first.
     With a performance model, each row also shows its last-7-days score and the
@@ -174,6 +178,10 @@ def scoreboard(stats: list[dict], now: datetime, model=None) -> list[list]:
     for s, views in scored:
         keys = [("Clip", s["clip"], s["song"]), ("Hook", s["hook"], "")]
         keys += [("Hashtag", t, "") for t in s.get("tags", "").split()]
+        if s.get("style"):
+            keys.append(("Look", s["style"], ""))
+        if s.get("grade"):  # posts from before the grade test have none, so they're left out
+            keys.append(("Grade", GRADE_NAMES.get(s["grade"], s["grade"]), ""))
         for k in keys:
             groups.setdefault(k, []).append((s, views))
 
@@ -189,14 +197,16 @@ def scoreboard(stats: list[dict], now: datetime, model=None) -> list[list]:
         row = [kind, name, song, n, round(views / n), score, per_k("likes"),
                per_k("comments"), per_k("shares", "saves"),
                "early" if n < FIRM_POSTS else "firm"]
-        if model is not None:
+        if model is not None and kind in ("Look", "Grade"):
+            row += ["", "Picked at random" if kind == "Look" else "Graded on the grade_share of posts"]
+        elif model is not None:
             mk, key = {"Clip": ("clip", items[0][0].get("clip_id", "")),
                        "Hook": ("hook", items[0][0].get("hook_id", "")),
                        "Hashtag": ("tag", name)}[kind]
             week = model.recent_score(mk, key)
             row += ["" if week is None else week, model.call(mk, key)]
         rows.append(row)
-    order = {"Clip": 0, "Hook": 1, "Hashtag": 2}
+    order = {"Grade": 0, "Clip": 1, "Hook": 2, "Look": 3, "Hashtag": 4}
     rows.sort(key=lambda r: (order[r[0]], -r[5], -r[3]))
     head = [f"Updated {now:%Y-%m-%d %H:%M} UTC from {len(scored)} posts at least a day old. "
             f"Score 100 = a typical post on its platform; 200 = twice the views. "

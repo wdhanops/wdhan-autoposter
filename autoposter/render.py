@@ -49,6 +49,7 @@ class Style:
     size: str = "large"            # small, medium or large
     caps: bool = False             # show the hook in capitals
     border_color: str = "black@0.85"
+    effect: str = ""               # "neon": hollow white letters over a soft white glow
 
 
 # The built-in looks, used when the Styles tab has none switched on.
@@ -77,10 +78,21 @@ def parse_colour(v: str) -> str | None:
     return f"0x{m.group(1).upper()}" if m else None
 
 
-def style_from_row(r: list[str], fonts: dict[str, str]) -> tuple[Style | None, str]:
+EFFECTS = ("neon",)
+
+# The brand kit's "Moody" grade (Canva: Brightness -8, Contrast +15, Highlights -10,
+# Shadows -20, Saturation -40, Vibrance -10, Vignette +25), as ffmpeg filters.
+GRADES = {
+    "moody": ("eq=brightness=-0.03:contrast=1.12:saturation=0.62,"
+              "curves=all='0/0 0.25/0.205 0.5/0.49 0.8/0.765 1/0.955',"
+              "vibrance=intensity=-0.10,vignette=angle=0.55"),
+}
+
+
+def style_from_row(r: list[str], fonts: dict[str, str], effect: str = "") -> tuple[Style | None, str]:
     """Build a Style from one Styles-tab row. Returns (style or None, note).
     Columns: name, active, font file, text colour, outline colour, box colour,
-    box opacity, position, size, all caps."""
+    box opacity, position, size, all caps. effect comes from the Effect column (L)."""
     r = [(c or "").strip() for c in r] + [""] * (10 - len(r))
     name, _, font_name, text_c, outline_c, box_c, opacity, pos, size, caps = r[:10]
     notes = []
@@ -124,10 +136,17 @@ def style_from_row(r: list[str], fonts: dict[str, str]) -> tuple[Style | None, s
     if sz not in SIZES:
         notes.append("size not recognised, using large")
         sz = "large"
-    if not border_color and not box:
+    fx = (effect or "").strip().lower()
+    if fx and fx not in EFFECTS:
+        notes.append(f"effect '{effect.strip()}' not recognised; use neon or leave it blank")
+        fx = ""
+    if fx == "neon" and box:
+        notes.append("neon letters skip the box")
+        box = None
+    if not border_color and not box and not fx:
         notes.append("no outline or box, so the text may be hard to read on bright video")
     style = Style(name or "custom", fontcolor, bool(border_color), box, y, font, sz,
-                  caps.lower() in ("y", "yes", "true", "1"), border_color or "black@0.85")
+                  caps.lower() in ("y", "yes", "true", "1"), border_color or "black@0.85", fx)
     return style, "; ".join(notes)
 
 
@@ -148,6 +167,7 @@ class Plan:
     style: Style
     hook_seconds: float | None   # None: hook stays up the whole clip
     intro: Intro | None = None
+    grade: str = ""              # a key of GRADES, or "" for the clip as it is
 
     @property
     def total(self) -> float:
@@ -156,6 +176,8 @@ class Plan:
     def describe(self) -> str:
         hold = "full" if self.hook_seconds is None else f"{self.hook_seconds:.1f}s"
         text = f"{self.start:.1f}-{self.start + self.length:.1f}s, {self.style.name}, hook {hold}"
+        if self.grade:
+            text += f", {self.grade} grade"
         if self.intro:
             text += f", intro {self.intro.seconds:.1f}s ({'own sound' if self.intro.own_sound else 'song under'})"
         return text
@@ -287,13 +309,19 @@ def render(src: str, hook_text: str, out_path: str, p: Plan, font: str | None = 
         tf.write(wrapped)
         text_file = tf.name
     try:
+        T = p.total
         draw = [f"fontfile='{_esc(font)}'", f"textfile='{_esc(text_file)}'",
-                f"fontsize={size}", f"fontcolor={p.style.fontcolor}", "line_spacing=14",
+                f"fontsize={size}", "line_spacing=14",
                 "text_align=center", f"x=(w-text_w)/2-30", f"y={y}"]
-        if p.style.border:
-            draw += [f"borderw={max(4, size // 11)}", f"bordercolor={p.style.border_color}"]
-        if p.style.box:
-            draw += ["box=1", f"boxcolor={p.style.box}", "boxborderw=26"]
+        neon = p.style.effect == "neon"
+        if neon:
+            draw.append("fontcolor=white")  # draws the letter shapes for the mask
+        else:
+            draw.append(f"fontcolor={p.style.fontcolor}")
+            if p.style.border:
+                draw += [f"borderw={max(4, size // 11)}", f"bordercolor={p.style.border_color}"]
+            if p.style.box:
+                draw += ["box=1", f"boxcolor={p.style.box}", "boxborderw=26"]
         # Fade the hook in over a quarter second; if it is timed, fade it out too.
         if p.hook_seconds:
             hs = p.hook_seconds
@@ -304,29 +332,48 @@ def render(src: str, hook_text: str, out_path: str, p: Plan, font: str | None = 
             draw.append("alpha='min(1,t/0.25)'")
         fit = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p"
         aud = "aformat=sample_rates=48000:channel_layouts=stereo"
-        T = p.total
         song_first = not p.intro or not p.intro.own_sound
         fade = "afade=t=in:d=0.12," if (p.start > 0 and song_first) else ""
         finish = (f"loudnorm=I={TARGET_LUFS}:TP=-1.5:LRA=11,"
                   f"{fade}afade=t=out:st={max(0, T - 0.6):.2f}:d=0.6")
-        hook = f"drawtext={':'.join(draw)}"
+        grade = f"{GRADES[p.grade]}," if p.grade in GRADES else ""
+
+        def finish_video(src_label: str) -> str:
+            """The grade, then the hook, from src_label to [v]."""
+            if not neon:
+                return f"[{src_label}]{grade}drawtext={':'.join(draw)}[v]"
+            # Hollow letters: the letter shapes grown a little, minus the shapes shrunk a
+            # little, leaves an outline. A blurred copy of that outline is the neon glow.
+            ring = max(1, round(size / 40))
+            canvas = f"color=c=black:s={W}x{H}:r=30:d={T:.2f},format=gray"
+            white = f"color=c=white:s={W}x{H}:r=30:d={T:.2f},format=rgba"
+            return (f"[{src_label}]{grade}null[gbase];"
+                    f"{canvas},drawtext={':'.join(draw)},split=2[nm1][nm2];"
+                    f"[nm1]{','.join(['dilation'] * (ring + 1))}[nout];"
+                    f"[nm2]{','.join(['erosion'] * ring)}[nin];"
+                    f"[nout][nin]blend=all_mode=difference,split=2[nring][nr2];"
+                    f"[nr2]gblur=sigma={max(6, size // 7)},lut=y='min(200,val*2.5)'[nglow];"
+                    f"{white}[nw1];{white}[nw2];"
+                    f"[nw1][nglow]alphamerge[ngl];[nw2][nring]alphamerge[nrg];"
+                    f"[gbase][ngl]overlay=shortest=1[nb];[nb][nrg]overlay=shortest=1,format=yuv420p[v]")
+
         if not p.intro:
             inputs = ["-ss", f"{p.start:.2f}", "-t", f"{L:.2f}", "-i", src]
-            graph = f"[0:v]{fit},{hook}[v];[0:a]{finish}[a]"
+            graph = f"[0:v]{fit}[cv];{finish_video('cv')};[0:a]{finish}[a]"
         elif p.intro.own_sound:
             I = p.intro.seconds
             inputs = ["-ss", f"{p.start:.2f}", "-t", f"{L:.2f}", "-i", src,
                       "-t", f"{I:.2f}", "-i", p.intro.path]
             graph = (f"[1:v]{fit}[iv];[0:v]{fit}[sv];[1:a]{aud},afade=t=out:st={max(0, I - 0.15):.2f}:d=0.15[ia];"
                      f"[0:a]{aud},afade=t=in:d=0.1[sa];"
-                     f"[iv][ia][sv][sa]concat=n=2:v=1:a=1[cv][ca];[cv]{hook}[v];[ca]{finish}[a]")
+                     f"[iv][ia][sv][sa]concat=n=2:v=1:a=1[cv][ca];{finish_video('cv')};[ca]{finish}[a]")
         else:
             I = p.intro.seconds
             inputs = ["-ss", f"{p.start:.2f}", "-t", f"{I + L:.2f}", "-i", src,
                       "-ss", f"{p.start + I:.2f}", "-t", f"{L:.2f}", "-i", src,
                       "-t", f"{I:.2f}", "-i", p.intro.path]
             graph = (f"[2:v]{fit}[iv];[1:v]{fit}[sv];[iv][sv]concat=n=2:v=1:a=0[cv];"
-                     f"[cv]{hook}[v];[0:a]{aud},{finish}[a]")
+                     f"{finish_video('cv')};[0:a]{aud},{finish}[a]")
         cmd = ["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", graph,
                "-map", "[v]", "-map", "[a]", "-t", f"{T:.2f}",
                "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "20",
