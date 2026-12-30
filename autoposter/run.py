@@ -738,6 +738,17 @@ def main(argv: list[str]) -> int:
                 rows = load_log_rows(sheet)
         except Exception as e:
             print(f"Rechecking booked posts failed: {type(e).__name__}: {e}")
+    if not dry:
+        # Stories booked for an account whose stories are now switched off are taken back.
+        want = {x.strip().lower() + STORY for x in settings.get("stories", "").split(",") if x.strip()}
+        stale = [r for r in pending_jobs(rows, now)
+                 if r["platform"].endswith(STORY) and r["platform"] not in want]
+        if stale:
+            try:
+                cancel_pending(sheet, stale, now, why="stories switched off")
+                rows = load_log_rows(sheet)
+            except Exception as e:
+                print(f"Cancelling booked stories failed: {type(e).__name__}")
     learn = yes(settings.get("learn_from_results", "yes"))
     perf = load_performance(sheet, rows, now, settings["timezone"]) if learn else None
     if drafts and not dry:

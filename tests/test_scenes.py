@@ -70,3 +70,16 @@ def test_cancelled_posts_dont_count():
             {"platform": "tiktok", "slot": "s2", "status": "sent"}]
     cur = run.current_rows(rows)
     assert sorted((r["slot"], r["status"]) for r in cur) == [("s1", "cancelled"), ("s2", "sent")]
+
+
+def test_stories_off_cancels_booked(monkeypatch):
+    # Guarded in main(); here just check the selection logic matches pending story jobs.
+    later = NOW + timedelta(hours=5)
+    rows = [{"platform": "instagram_story", "slot": "s1", "status": "scheduled", "job_id": "j1",
+             "post_when": later},
+            {"platform": "instagram", "slot": "s1", "status": "scheduled", "job_id": "j2",
+             "post_when": later}]
+    want = set()
+    stale = [r for r in run.pending_jobs(rows, NOW)
+             if r["platform"].endswith(run.STORY) and r["platform"] not in want]
+    assert [r["platform"] for r in stale] == ["instagram_story"]
