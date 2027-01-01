@@ -49,3 +49,18 @@ def test_neon_and_grade_render(tmp_path):
     p = render.Plan(0, 6, st, None, grade="moody")
     render.render(str(src), "Loud and proud.", str(out), p)
     assert render.check_output(str(out), p.total) == []
+
+
+def test_neon_share_half(monkeypatch):
+    monkeypatch.setattr(render, "duration", lambda src: 20.0)
+    looks = [render.Style(f"old{i}", "white", True, None, 0.15) for i in range(6)]
+    looks += [render.Style(f"neon{i}", "white", False, None, 0.15, effect="neon") for i in range(2)]
+    rng = random.Random(3)
+    last, neon = None, 0
+    for _ in range(2000):
+        p = render.plan("x", last, rng, None, looks, effect_share={"neon": 50})
+        last = p.style.name
+        neon += p.style.effect == "neon"
+    assert 900 < neon < 1100
+    assert run.effect_shares({"neon_share": "50"}) == {"neon": 50.0}
+    assert run.effect_shares({"neon_share": ""}) == {}

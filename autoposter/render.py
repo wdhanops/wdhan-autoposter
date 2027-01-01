@@ -272,12 +272,27 @@ def _measure(src: str, start: float, length: float) -> tuple[float, float]:
 
 def plan(src: str, last_style: str | None, rng: random.Random, intro: Intro | None = None,
          styles: list[Style] | None = None, full_share: float = 60,
-         hook_min: float = 3.5, hook_max: float = 6.0) -> Plan:
+         hook_min: float = 3.5, hook_max: float = 6.0,
+         effect_share: dict[str, float] | None = None) -> Plan:
     # Clips are used whole, at the length they were uploaded.
     start, length = 0.0, duration(src)
     if intro and not intro.own_sound:
         length = min(length, max(1.0, duration(src) - start - intro.seconds))
     pool = styles or STYLES
+    # effect_share, e.g. {"neon": 50}: that percent of posts use a look with that effect,
+    # and the other looks share the rest. Groups with no look that fits are skipped.
+    if effect_share:
+        roll, acc = rng.uniform(0, 100), 0.0
+        chosen = None
+        for fx, share in effect_share.items():
+            acc += share
+            if roll < acc:
+                chosen = fx
+                break
+        groups = {fx: [s for s in pool if s.effect == fx] for fx in effect_share}
+        plain = [s for s in pool if s.effect not in effect_share]
+        group = groups.get(chosen) if chosen else plain
+        pool = group or plain or pool
     style = rng.choice([s for s in pool if s.name != last_style] or pool)
     lead = intro.seconds if intro else 0
     lo, hi = sorted((max(1.0, hook_min), max(1.0, hook_max)))

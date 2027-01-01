@@ -205,6 +205,15 @@ def load_fonts(gs, folder_id: str, work: str) -> dict[str, str]:
     return fonts
 
 
+def effect_shares(settings: dict) -> dict[str, float]:
+    """neon_share in Settings: percent of posts that use a neon look (blank = picked evenly)."""
+    v = settings.get("neon_share", "").strip().rstrip("%")
+    try:
+        return {"neon": min(100.0, max(0.0, float(v)))} if v else {}
+    except ValueError:
+        return {}
+
+
 def pick_grade(settings: dict, rng: random.Random) -> str:
     """The colour grade for one post: the grade setting (e.g. moody) on grade_share percent
     of posts, "none" on the rest, so the Scoreboard can compare the two."""
@@ -893,7 +902,8 @@ def post_one(gs, sheet, platform, slot, clips, clip_notes, hooks, tags, log, row
         fitting = [st for st in (styles or render.STYLES) if render.hook_fits(hook.text, style=st)]
         p = render.plan(src, last_style, rng, intro,
                         fitting or None, num(settings, "hook_full_share"),
-                        num(settings, "hook_min_seconds"), num(settings, "hook_max_seconds"))
+                        num(settings, "hook_min_seconds"), num(settings, "hook_max_seconds"),
+                        effect_share=effect_shares(settings))
         p = replace(p, grade="" if grade == "none" else grade)
         render.render(src, hook.text, out, p)
         problems = render.check_output(out, p.total)
